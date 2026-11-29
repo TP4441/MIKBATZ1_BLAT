@@ -1921,13 +1921,12 @@
     if (!isCloudApiConfigured()) {
       throw new Error("שרת הענן אינו מוגדר להעלאת תמונות");
     }
-    const res = await fetch(`${CLOUD_API_BASE}/api/note-images`, {
+    const res = await fetch(`${CLOUD_API_BASE}/api/note-images?qId=${encodeURIComponent(qId)}`, {
       method: "POST",
       headers: {
         "Content-Type": item.mime || "image/webp",
         "X-User-Id": userIdentity.userId,
         "X-Client-Secret": userIdentity.clientSecret,
-        "X-Question-Id": qId,
         "X-Image-Width": String(item.w || 0),
         "X-Image-Height": String(item.h || 0),
       },
