@@ -17,8 +17,12 @@ const UNUSED_STALE_INACTIVE_MS = 24 * 60 * 60 * 1000; // Empty profiles inactive
 const LEADERBOARD_CACHE_TTL_MS = 45 * 1000; // 45 seconds in-memory leaderboard cache
 const VALID_USER_ROLES = new Set(["user", "supervisor"]);
 
-const WORKER_VERSION = "2026.11.27.4";
-const WORKER_SCHEMA_VERSION = 10;
+const WORKER_VERSION = "2026.11.29.1";
+const WORKER_SCHEMA_VERSION = 11;
+const MAX_NOTE_IMAGES_PER_NOTE = 3;
+const MAX_NOTE_IMAGE_BYTES = 350 * 1024;
+const NOTE_IMAGE_UPLOAD_LIMIT_PER_HOUR = 30;
+const NOTE_IMAGE_UNATTACHED_TTL_MS = 24 * 60 * 60 * 1000;
 const GITHUB_REPO_OWNER = "TP4441";
 const GITHUB_REPO_NAME = "MIKBATZ1_BLAT";
 const DEFAULT_CF_ACCOUNT_ID = "e612e80b92d2545210e838c4825c5ca0";
@@ -33,6 +37,12 @@ const CLOUDFLARE_FREE_QUOTAS = {
   d1RowsWrittenPerDay: 100000,
   d1StorageBytes: 500 * 1024 * 1024, // 500 MB per D1 database
   workerCpuMsPerRequest: 10,
+  r2StorageBytes: 10 * 1024 * 1024 * 1024, // 10 GB/month free
+  r2StorageHardCapBytes: Math.floor(9.5 * 1024 * 1024 * 1024), // 9.5 GB hard block (safety margin)
+  r2ClassAPerMonth: 1000000, // 1M Class A ops/month free
+  r2ClassAHardCap: 950000, // 950k hard block
+  r2ClassBPerMonth: 10000000, // 10M Class B ops/month free
+  r2ClassBHardCap: 9500000, // 9.5M hard block
 };
 
 const GITHUB_FREE_QUOTAS = {
@@ -82,7 +92,7 @@ function invalidateLeaderboardCache() {
 const CORS_HEADERS = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "GET, POST, PUT, DELETE, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-User-Id, X-Client-Secret",
+  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-User-Id, X-Client-Secret, X-Question-Id, X-Image-Width, X-Image-Height",
   "Access-Control-Max-Age": "86400",
 };
 
@@ -1243,9 +1253,187 @@ async function syncDeletionToUserProgress(db, userId, qId, kind, now = Date.now(
   invalidateLeaderboardCache();
 }
 
+function parseNoteImagesJson(raw) {
+  if (!raw || raw === "[]") return [];
+  const parsed = typeof raw === "string" ? parseJsonSafe(raw, []) : raw;
+  if (!Array.isArray(parsed)) return [];
+  const out = [];
+  for (const item of parsed) {
+    if (!item || typeof item !== "object") continue;
+    const id = String(item.id || "").trim();
+    if (!id || !/^[a-zA-Z0-9_-]{4,80}$/.test(id)) continue;
+    const entry = {
+      id,
+      w: Math.max(0, Number(item.w) || 0),
+      h: Math.max(0, Number(item.h) || 0),
+      bytes: Math.max(0, Number(item.bytes) || 0),
+    };
+    if (item.ext && item.ext !== "webp" && /^[a-z0-9]{2,5}$/.test(String(item.ext))) {
+      entry.ext = String(item.ext);
+    }
+    out.push(entry);
+    if (out.length >= MAX_NOTE_IMAGES_PER_NOTE) break;
+  }
+  return out;
+}
+
+function getNoteImagesBaseUrl(env) {
+  return String(env?.R2_PUBLIC_BASE_URL || "").trim().replace(/\/+$/, "");
+}
+
+function getUtcMonthKey(now = Date.now()) {
+  return new Date(now).toISOString().slice(0, 7);
+}
+
+async function getR2QuotaStatus(db, now = Date.now(), additionalBytes = 0) {
+  const monthUtc = getUtcMonthKey(now);
+  const [storageRow, usageRow] = await Promise.all([
+    db.prepare("SELECT COALESCE(SUM(size_bytes), 0) AS totalBytes, COUNT(*) AS cnt FROM note_images").first().catch(() => null),
+    db.prepare("SELECT class_a_ops, class_b_ops FROM r2_monthly_usage WHERE month_utc = ?").bind(monthUtc).first().catch(() => null),
+  ]);
+
+  const storageBytes = Number(storageRow?.totalBytes) || 0;
+  const imagesCount = Number(storageRow?.cnt) || 0;
+  const classAOps = Number(usageRow?.class_a_ops) || 0;
+  const classBOps = Number(usageRow?.class_b_ops) || 0;
+
+  let blockedReason = "";
+  let quotaType = "";
+  if (storageBytes + additionalBytes > CLOUDFLARE_FREE_QUOTAS.r2StorageHardCapBytes) {
+    blockedReason = "האתר הגיע למכסת האחסון החינמית של R2 (9.5 GB / 10 GB) — העלאת תמונות חדשות נחסמה כדי למנוע חיוב.";
+    quotaType = "storage";
+  } else if (classAOps >= CLOUDFLARE_FREE_QUOTAS.r2ClassAHardCap) {
+    blockedReason = "האתר הגיע למכסת פעולות הכתיבה החודשית החינמית של R2 (Class A) — העלאת תמונות נחסמה עד החודש הבא.";
+    quotaType = "classA";
+  } else if (classBOps >= CLOUDFLARE_FREE_QUOTAS.r2ClassBHardCap) {
+    blockedReason = "האתר הגיע למכסת פעולות הקריאה החודשית החינמית של R2 (Class B) — פעולות R2 נחסמו עד החודש הבא.";
+    quotaType = "classB";
+  }
+
+  return {
+    monthUtc,
+    imagesCount,
+    storageBytes,
+    storageLimit: CLOUDFLARE_FREE_QUOTAS.r2StorageBytes,
+    storageHardCap: CLOUDFLARE_FREE_QUOTAS.r2StorageHardCapBytes,
+    classAOps,
+    classALimit: CLOUDFLARE_FREE_QUOTAS.r2ClassAPerMonth,
+    classAHardCap: CLOUDFLARE_FREE_QUOTAS.r2ClassAHardCap,
+    classBOps,
+    classBLimit: CLOUDFLARE_FREE_QUOTAS.r2ClassBPerMonth,
+    classBHardCap: CLOUDFLARE_FREE_QUOTAS.r2ClassBHardCap,
+    blocked: Boolean(blockedReason),
+    quotaType,
+    blockedReason,
+  };
+}
+
+async function incrementR2MonthlyOps(db, { classA = 0, classB = 0 } = {}, now = Date.now()) {
+  if (!classA && !classB) return;
+  const monthUtc = getUtcMonthKey(now);
+  await db
+    .prepare(
+      `INSERT INTO r2_monthly_usage (month_utc, class_a_ops, class_b_ops, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(month_utc) DO UPDATE SET
+         class_a_ops = r2_monthly_usage.class_a_ops + excluded.class_a_ops,
+         class_b_ops = r2_monthly_usage.class_b_ops + excluded.class_b_ops,
+         updated_at = excluded.updated_at`
+    )
+    .bind(monthUtc, classA, classB, now)
+    .run()
+    .catch(() => {});
+}
+
+function detectImageMagic(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.byteLength < 12) return null;
+  // WebP: "RIFF" .... "WEBP"
+  if (
+    bytes[0] === 0x52 && bytes[1] === 0x49 && bytes[2] === 0x46 && bytes[3] === 0x46 &&
+    bytes[8] === 0x57 && bytes[9] === 0x45 && bytes[10] === 0x42 && bytes[11] === 0x50
+  ) {
+    return { mime: "image/webp", ext: "webp" };
+  }
+  // JPEG: FF D8 FF
+  if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
+    return { mime: "image/jpeg", ext: "jpg" };
+  }
+  // PNG: 89 50 4E 47 0D 0A 1A 0A
+  if (
+    bytes[0] === 0x89 && bytes[1] === 0x50 && bytes[2] === 0x4e && bytes[3] === 0x47 &&
+    bytes[4] === 0x0d && bytes[5] === 0x0a && bytes[6] === 0x1a && bytes[7] === 0x0a
+  ) {
+    return { mime: "image/png", ext: "png" };
+  }
+  return null;
+}
+
+async function deleteR2KeysSafe(env, keys) {
+  if (!env?.NOTE_IMAGES || !Array.isArray(keys) || keys.length === 0) return;
+  const clean = [...new Set(keys.filter((k) => typeof k === "string" && k.length > 0))];
+  if (clean.length === 0) return;
+  try {
+    await env.NOTE_IMAGES.delete(clean);
+  } catch {
+    // Ignore R2 deletion errors for already-missing objects
+  }
+}
+
+async function purgeNoteImageCache(requestUrl, imageIds) {
+  if (!requestUrl || !Array.isArray(imageIds) || imageIds.length === 0) return;
+  try {
+    const cache = typeof caches !== "undefined" ? caches.default : null;
+    if (!cache) return;
+    await Promise.all(
+      imageIds.map((id) =>
+        cache.delete(new Request(new URL(`/api/note-images/${encodeURIComponent(id)}`, requestUrl).toString(), { method: "GET" })).catch(() => {})
+      )
+    );
+  } catch {
+    // Ignore cache errors
+  }
+}
+
+async function deleteNoteImagesByIds(env, imageIds, requestUrl = "") {
+  const cleanIds = [...new Set((imageIds || []).map((id) => String(id || "").trim()).filter(Boolean))];
+  if (cleanIds.length === 0) return;
+  const placeholders = cleanIds.map(() => "?").join(",");
+  const rowsRes = await env.DB
+    .prepare(`SELECT image_id, r2_key FROM note_images WHERE image_id IN (${placeholders})`)
+    .bind(...cleanIds)
+    .all()
+    .catch(() => ({ results: [] }));
+  const r2Keys = (rowsRes.results || []).map((r) => r.r2_key);
+  await deleteR2KeysSafe(env, r2Keys);
+  await env.DB.prepare(`DELETE FROM note_images WHERE image_id IN (${placeholders})`).bind(...cleanIds).run().catch(() => {});
+  if (requestUrl) {
+    await purgeNoteImageCache(requestUrl, cleanIds);
+  }
+}
+
+async function cleanupOrphanNoteImages(env, now = Date.now()) {
+  try {
+    const cutoff = now - NOTE_IMAGE_UNATTACHED_TTL_MS;
+    const stale = await env.DB
+      .prepare("SELECT image_id, r2_key FROM note_images WHERE attached = 0 AND created_at < ? LIMIT 10")
+      .bind(cutoff)
+      .all();
+    const rows = stale?.results || [];
+    if (rows.length === 0) return;
+    await deleteR2KeysSafe(env, rows.map((r) => r.r2_key));
+    const placeholders = rows.map(() => "?").join(",");
+    await env.DB
+      .prepare(`DELETE FROM note_images WHERE image_id IN (${placeholders})`)
+      .bind(...rows.map((r) => r.image_id))
+      .run();
+  } catch {
+    // Best-effort background cleanup
+  }
+}
+
 async function fetchCommunityData(db) {
   const [notesRes, noteRepliesRes, probsRes, problemFlagsRes, overridesRes] = await Promise.all([
-    db.prepare("SELECT q_id, user_id, author, emoji, category, text, updated_at FROM community_notes").all(),
+    db.prepare("SELECT q_id, user_id, author, emoji, category, text, images_json, updated_at FROM community_notes").all(),
     db
       .prepare(
         `SELECT reply_id, q_id, note_user_id, parent_reply_id, reply_to_author, user_id, author, emoji, category, text, created_at, updated_at
@@ -1270,6 +1458,7 @@ async function fetchCommunityData(db) {
       emoji: r.emoji,
       category: r.category,
       text: r.text,
+      images: parseNoteImagesJson(r.images_json),
       updatedAt: Number(r.updated_at) || 0,
     };
   }
@@ -1357,11 +1546,12 @@ async function getCachedCommunityData(db, version) {
 
 async function handleBootstrap(env) {
   const now = Date.now();
-  const [syncMeta, takenNames, onlineUsers, customIdentities] = await Promise.all([
+  const [syncMeta, takenNames, onlineUsers, customIdentities, r2Status] = await Promise.all([
     getSyncMetaState(env.DB, now),
     getTakenNamesMap(env.DB),
     getOnlineUsersList(env.DB, now),
     getCustomIdentitiesList(env.DB),
+    getR2QuotaStatus(env.DB, now),
   ]);
   const communityVersion = syncMeta.communityVersion;
   const communityData = await getCachedCommunityData(env.DB, communityVersion);
@@ -1370,6 +1560,9 @@ async function handleBootstrap(env) {
     ok: true,
     communityVersion,
     ...communityData,
+    noteImagesBaseUrl: getNoteImagesBaseUrl(env),
+    r2QuotaBlocked: Boolean(r2Status?.blocked),
+    r2QuotaReason: r2Status?.blockedReason || "",
     takenNames,
     customIdentities,
     onlineUsers,
@@ -1533,7 +1726,7 @@ async function fetchLeaderboardBaseEntries(db) {
        LEFT JOIN (
          SELECT user_id, COUNT(*) AS cnt
          FROM community_notes
-         WHERE TRIM(text) != ''
+         WHERE TRIM(text) != '' OR (images_json IS NOT NULL AND images_json != '' AND images_json != '[]')
          GROUP BY user_id
        ) n
          ON i.user_id = n.user_id
@@ -1758,6 +1951,170 @@ async function handleIdentityPing(request, env) {
   });
 }
 
+async function handleUploadNoteImage(request, env, ctx) {
+  if (!env.NOTE_IMAGES) {
+    return errorResponse("אחסון תמונות (R2) אינו מוגדר בשרת", 503);
+  }
+
+  const url = new URL(request.url);
+  const userId = String(request.headers.get("X-User-Id") || url.searchParams.get("userId") || "").trim();
+  const clientSecret = String(request.headers.get("X-Client-Secret") || url.searchParams.get("clientSecret") || "");
+  const qId = String(request.headers.get("X-Question-Id") || url.searchParams.get("qId") || "").trim().slice(0, 120);
+  const widthRaw = Number.parseInt(request.headers.get("X-Image-Width") || url.searchParams.get("w") || "0", 10);
+  const heightRaw = Number.parseInt(request.headers.get("X-Image-Height") || url.searchParams.get("h") || "0", 10);
+  const width = Number.isFinite(widthRaw) && widthRaw > 0 ? Math.min(10000, widthRaw) : 0;
+  const height = Number.isFinite(heightRaw) && heightRaw > 0 ? Math.min(10000, heightRaw) : 0;
+
+  if (!userId || !clientSecret) {
+    return errorResponse("Missing authentication headers", 401);
+  }
+
+  const auth = await verifyOrBindClientSecret(env.DB, userId, clientSecret);
+  if (!auth.ok) {
+    return authFailureResponse(auth);
+  }
+
+  const contentLength = Number(request.headers.get("Content-Length") || 0);
+  if (contentLength > MAX_NOTE_IMAGE_BYTES) {
+    return errorResponse(`התמונה גדולה מדי (מקסימום ${Math.round(MAX_NOTE_IMAGE_BYTES / 1024)} KB)`, 413);
+  }
+
+  let arrayBuf;
+  try {
+    arrayBuf = await request.arrayBuffer();
+  } catch {
+    return errorResponse("Failed to read image body", 400);
+  }
+  const bytes = new Uint8Array(arrayBuf);
+  if (bytes.byteLength === 0) {
+    return errorResponse("Empty image payload", 400);
+  }
+  if (bytes.byteLength > MAX_NOTE_IMAGE_BYTES) {
+    return errorResponse(`התמונה גדולה מדי (מקסימום ${Math.round(MAX_NOTE_IMAGE_BYTES / 1024)} KB)`, 413);
+  }
+
+  const detected = detectImageMagic(bytes);
+  if (!detected) {
+    return errorResponse("סוג קובץ לא נתמך (נתמכים WebP, JPEG, PNG בלבד)", 400);
+  }
+
+  const now = Date.now();
+  const r2Quota = await getR2QuotaStatus(env.DB, now, bytes.byteLength);
+  if (r2Quota.blocked) {
+    return errorResponse(r2Quota.blockedReason, 429, {
+      quotaExceeded: true,
+      quotaType: r2Quota.quotaType,
+    });
+  }
+
+  const oneHourAgo = now - 60 * 60 * 1000;
+  const rateRow = await env.DB
+    .prepare("SELECT COUNT(*) AS cnt FROM note_images WHERE user_id = ? AND created_at > ?")
+    .bind(userId, oneHourAgo)
+    .first();
+  if ((Number(rateRow?.cnt) || 0) >= NOTE_IMAGE_UPLOAD_LIMIT_PER_HOUR) {
+    return errorResponse("חרגת ממגבלת העלאת התמונות לשעה (30). נסה שוב מאוחר יותר.", 429);
+  }
+
+  const randPart = crypto.randomUUID().replace(/-/g, "").slice(0, 12);
+  const imageId = `ni_${now.toString(36)}_${randPart}`;
+  const r2Key = `notes/${imageId}.${detected.ext}`;
+
+  await env.NOTE_IMAGES.put(r2Key, bytes, {
+    httpMetadata: {
+      contentType: detected.mime,
+      cacheControl: "public, max-age=31536000, immutable",
+    },
+  });
+
+  await env.DB
+    .prepare(
+      `INSERT INTO note_images (image_id, r2_key, user_id, q_id, mime, size_bytes, width, height, attached, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`
+    )
+    .bind(imageId, r2Key, userId, qId, detected.mime, bytes.byteLength, width, height, now)
+    .run();
+
+  await incrementR2MonthlyOps(env.DB, { classA: 1 }, now);
+
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(cleanupOrphanNoteImages(env, now));
+  }
+
+  const image = {
+    id: imageId,
+    w: width,
+    h: height,
+    bytes: bytes.byteLength,
+  };
+  if (detected.ext !== "webp") {
+    image.ext = detected.ext;
+  }
+
+  return jsonResponse({ ok: true, image });
+}
+
+async function handleGetNoteImage(request, env, ctx, imageId) {
+  if (!env.NOTE_IMAGES) {
+    return errorResponse("R2 not configured", 503);
+  }
+  if (!imageId || !/^[a-zA-Z0-9_-]{4,80}$/.test(imageId)) {
+    return errorResponse("Invalid image ID", 400);
+  }
+
+  const cache = typeof caches !== "undefined" ? caches.default : null;
+  const cacheKey = new Request(request.url, { method: "GET" });
+  if (cache) {
+    const cached = await cache.match(cacheKey).catch(() => null);
+    if (cached) {
+      const headers = new Headers(cached.headers);
+      for (const [k, v] of Object.entries(CORS_HEADERS)) {
+        headers.set(k, v);
+      }
+      return new Response(cached.body, { status: cached.status, headers });
+    }
+  }
+
+  const metaRow = await env.DB
+    .prepare("SELECT r2_key, mime FROM note_images WHERE image_id = ?")
+    .bind(imageId)
+    .first();
+  if (!metaRow) {
+    return errorResponse("Image not found", 404);
+  }
+
+  const now = Date.now();
+  const r2Quota = await getR2QuotaStatus(env.DB, now);
+  if (r2Quota.quotaType === "classB") {
+    return errorResponse(r2Quota.blockedReason, 429, { quotaExceeded: true, quotaType: "classB" });
+  }
+
+  const obj = await env.NOTE_IMAGES.get(metaRow.r2_key);
+  if (!obj) {
+    return errorResponse("Image not found in storage", 404);
+  }
+
+  if (ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(incrementR2MonthlyOps(env.DB, { classB: 1 }, now));
+  } else {
+    await incrementR2MonthlyOps(env.DB, { classB: 1 }, now);
+  }
+
+  const headers = new Headers({
+    "Content-Type": metaRow.mime || obj.httpMetadata?.contentType || "image/webp",
+    "Cache-Control": "public, max-age=31536000, immutable",
+    "X-Content-Type-Options": "nosniff",
+    ...CORS_HEADERS,
+  });
+  const response = new Response(obj.body, { status: 200, headers });
+
+  if (cache && ctx && typeof ctx.waitUntil === "function") {
+    ctx.waitUntil(cache.put(cacheKey, response.clone()).catch(() => {}));
+  }
+
+  return response;
+}
+
 async function handlePutNote(request, env, qId) {
   const body = await readJsonBody(request);
   if (!body) return errorResponse("Invalid JSON", 400);
@@ -1768,6 +2125,7 @@ async function handlePutNote(request, env, qId) {
   const category = String(body.category || "").trim();
   const text = typeof body.text === "string" ? body.text : "";
   const clientSecret = typeof body.clientSecret === "string" ? body.clientSecret : "";
+  const rawImages = Array.isArray(body.images) ? body.images : [];
 
   const auth = await verifyOrBindClientSecret(env.DB, userId, clientSecret, {
     name: author,
@@ -1782,13 +2140,30 @@ async function handlePutNote(request, env, qId) {
     return authFailureResponse(auth);
   }
 
+  const requestedIds = [];
+  for (const item of rawImages) {
+    const id = typeof item === "string" ? item.trim() : String(item?.id || "").trim();
+    if (!id || !/^[a-zA-Z0-9_-]{4,80}$/.test(id)) continue;
+    if (!requestedIds.includes(id)) requestedIds.push(id);
+    if (requestedIds.length >= MAX_NOTE_IMAGES_PER_NOTE) break;
+  }
+
+  const existingNoteRow = await env.DB
+    .prepare("SELECT images_json FROM community_notes WHERE q_id = ? AND user_id = ?")
+    .bind(qId, userId)
+    .first();
+  const existingImages = parseNoteImagesJson(existingNoteRow?.images_json);
+
   const trimmed = text.trim();
-  if (!trimmed) {
+  if (!trimmed && requestedIds.length === 0) {
     const now = Date.now();
     const [delRes, delRepliesRes] = await env.DB.batch([
       env.DB.prepare("DELETE FROM community_notes WHERE q_id = ? AND user_id = ?").bind(qId, userId),
       env.DB.prepare("DELETE FROM note_replies WHERE q_id = ? AND note_user_id = ?").bind(qId, userId),
     ]);
+    if (existingImages.length > 0) {
+      await deleteNoteImagesByIds(env, existingImages.map((img) => img.id), request.url);
+    }
     if ((delRes?.meta?.changes ?? 0) > 0 || (delRepliesRes?.meta?.changes ?? 0) > 0) {
       await bumpCommunityVersion(env.DB, now);
       await syncDeletionToUserProgress(env.DB, userId, qId, "note", now);
@@ -1801,26 +2176,81 @@ async function handlePutNote(request, env, qId) {
     return errorResponse("Note is too long (max 8000 chars)", 400);
   }
 
+  let finalImages = [];
+  if (requestedIds.length > 0) {
+    const placeholders = requestedIds.map(() => "?").join(",");
+    const imgRowsRes = await env.DB
+      .prepare(
+        `SELECT image_id, user_id, mime, size_bytes, width, height
+         FROM note_images
+         WHERE image_id IN (${placeholders})`
+      )
+      .bind(...requestedIds)
+      .all();
+    const byId = new Map((imgRowsRes.results || []).map((r) => [r.image_id, r]));
+    const existingIdsSet = new Set(existingImages.map((img) => img.id));
+    for (const id of requestedIds) {
+      const row = byId.get(id);
+      if (!row) {
+        return errorResponse("תמונה לא נמצאה בשרת", 400);
+      }
+      if (row.user_id !== userId && !existingIdsSet.has(id)) {
+        return errorResponse("אין הרשאה לשייך תמונה זו", 403);
+      }
+      const ext = row.mime === "image/jpeg" ? "jpg" : row.mime === "image/png" ? "png" : "webp";
+      const entry = {
+        id: row.image_id,
+        w: Number(row.width) || 0,
+        h: Number(row.height) || 0,
+        bytes: Number(row.size_bytes) || 0,
+      };
+      if (ext !== "webp") entry.ext = ext;
+      finalImages.push(entry);
+    }
+  }
+
+  const finalIdSet = new Set(finalImages.map((img) => img.id));
+  const removedIds = existingImages.map((img) => img.id).filter((id) => !finalIdSet.has(id));
+
   const updatedAt = Date.now();
-  await env.DB
-    .prepare(
-      `INSERT INTO community_notes (q_id, user_id, author, emoji, category, text, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?)
-       ON CONFLICT(q_id, user_id) DO UPDATE SET
-         author = excluded.author,
-         emoji = excluded.emoji,
-         category = excluded.category,
-         text = excluded.text,
-         updated_at = excluded.updated_at`
-    )
-    .bind(qId, userId, author || "אנונימי", emoji, category, text, updatedAt)
-    .run();
+  const imagesJsonStr = JSON.stringify(finalImages);
+  const stmts = [
+    env.DB
+      .prepare(
+        `INSERT INTO community_notes (q_id, user_id, author, emoji, category, text, images_json, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(q_id, user_id) DO UPDATE SET
+           author = excluded.author,
+           emoji = excluded.emoji,
+           category = excluded.category,
+           text = excluded.text,
+           images_json = excluded.images_json,
+           updated_at = excluded.updated_at`
+      )
+      .bind(qId, userId, author || "אנונימי", emoji, category, text, imagesJsonStr, updatedAt),
+  ];
+
+  if (finalImages.length > 0) {
+    const placeholders = finalImages.map(() => "?").join(",");
+    stmts.push(
+      env.DB
+        .prepare(`UPDATE note_images SET attached = 1, q_id = ? WHERE image_id IN (${placeholders})`)
+        .bind(qId, ...finalImages.map((img) => img.id))
+    );
+  }
+
+  await env.DB.batch(stmts);
+
+  if (removedIds.length > 0) {
+    await deleteNoteImagesByIds(env, removedIds, request.url);
+  }
+
   await bumpCommunityVersion(env.DB, updatedAt);
   invalidateLeaderboardCache();
 
   return jsonResponse({
     ok: true,
-    note: { author: author || "אנונימי", emoji, category, text, updatedAt },
+    note: { author: author || "אנונימי", emoji, category, text, images: finalImages, updatedAt },
   });
 }
 
@@ -1836,16 +2266,20 @@ async function handleDeleteNote(request, env, qId) {
 
   // Prevent creating a bogus empty identity from deleting a non-existent note, or deleting someone else's
   const existingNote = await env.DB
-    .prepare("SELECT user_id FROM community_notes WHERE q_id = ? AND user_id = ?")
+    .prepare("SELECT user_id, images_json FROM community_notes WHERE q_id = ? AND user_id = ?")
     .bind(qId, userId)
     .first();
 
   if (existingNote) {
+    const existingImages = parseNoteImagesJson(existingNote.images_json);
     const now = Date.now();
     await env.DB.batch([
       env.DB.prepare("DELETE FROM community_notes WHERE q_id = ? AND user_id = ?").bind(qId, userId),
       env.DB.prepare("DELETE FROM note_replies WHERE q_id = ? AND note_user_id = ?").bind(qId, userId),
     ]);
+    if (existingImages.length > 0) {
+      await deleteNoteImagesByIds(env, existingImages.map((img) => img.id), request.url);
+    }
     await bumpCommunityVersion(env.DB, now);
     await syncDeletionToUserProgress(env.DB, userId, qId, "note", now);
     invalidateLeaderboardCache();
@@ -1915,7 +2349,10 @@ async function handleCreateNoteReply(request, env, qId, noteUserId) {
   }
 
   const targetNote = await env.DB
-    .prepare("SELECT q_id, author, emoji FROM community_notes WHERE q_id = ? AND user_id = ? AND TRIM(text) != ''")
+    .prepare(
+      `SELECT q_id, author, emoji FROM community_notes
+       WHERE q_id = ? AND user_id = ? AND (TRIM(text) != '' OR (images_json IS NOT NULL AND images_json != '' AND images_json != '[]'))`
+    )
     .bind(qId, noteUserId)
     .first();
   if (!targetNote) {
@@ -2650,7 +3087,7 @@ async function handleSyncLink(request, env) {
     if (guestAuth.ok) {
       if (mode === "merge") {
         const [guestNotesRes, targetNotesRes, guestProbsRes, targetProbsRes, guestProbFlagsRes, guestRepliesRes] = await Promise.all([
-          env.DB.prepare("SELECT q_id, text, updated_at FROM community_notes WHERE user_id = ?").bind(guestUserId).all(),
+          env.DB.prepare("SELECT q_id, text, images_json, updated_at FROM community_notes WHERE user_id = ?").bind(guestUserId).all(),
           env.DB.prepare("SELECT q_id FROM community_notes WHERE user_id = ?").bind(target.user_id).all(),
           env.DB.prepare("SELECT q_id, type, text, updated_at FROM community_problems WHERE user_id = ?").bind(guestUserId).all(),
           env.DB.prepare("SELECT q_id FROM community_problems WHERE user_id = ?").bind(target.user_id).all(),
@@ -2661,28 +3098,43 @@ async function handleSyncLink(request, env) {
         const targetNoteQIds = new Set((targetNotesRes.results || []).map((r) => r.q_id));
         const targetProbQIds = new Set((targetProbsRes.results || []).map((r) => r.q_id));
         const stmts = [];
+        const discardedGuestImageIds = [];
 
         for (const gn of guestNotesRes.results || []) {
+          const guestImgs = parseNoteImagesJson(gn.images_json);
           if (!targetNoteQIds.has(gn.q_id)) {
             stmts.push(
               env.DB
                 .prepare(
-                  `INSERT INTO community_notes (q_id, user_id, author, emoji, category, text, updated_at)
-                   VALUES (?, ?, ?, ?, ?, ?, ?)`
+                  `INSERT INTO community_notes (q_id, user_id, author, emoji, category, text, images_json, updated_at)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
                 )
-                .bind(gn.q_id, target.user_id, target.name, target.emoji, target.category, gn.text, gn.updated_at),
+                .bind(gn.q_id, target.user_id, target.name, target.emoji, target.category, gn.text, gn.images_json || "[]", gn.updated_at),
               env.DB
                 .prepare("UPDATE note_replies SET note_user_id = ? WHERE q_id = ? AND note_user_id = ?")
                 .bind(target.user_id, gn.q_id, guestUserId)
             );
+            if (guestImgs.length > 0) {
+              stmts.push(
+                env.DB
+                  .prepare("UPDATE note_images SET user_id = ? WHERE q_id = ? AND user_id = ?")
+                  .bind(target.user_id, gn.q_id, guestUserId)
+              );
+            }
           } else {
             stmts.push(
               env.DB.prepare("DELETE FROM note_replies WHERE q_id = ? AND note_user_id = ?").bind(gn.q_id, guestUserId)
             );
+            for (const img of guestImgs) {
+              discardedGuestImageIds.push(img.id);
+            }
           }
           stmts.push(
             env.DB.prepare("DELETE FROM community_notes WHERE q_id = ? AND user_id = ?").bind(gn.q_id, guestUserId)
           );
+        }
+        if (discardedGuestImageIds.length > 0) {
+          await deleteNoteImagesByIds(env, discardedGuestImageIds, request.url);
         }
 
         if ((guestRepliesRes.results || []).length > 0) {
@@ -2983,7 +3435,7 @@ async function handleAdminUsers(env, currentAdminSessionId = null) {
          FROM identities i
          LEFT JOIN user_progress up
            ON i.user_id = up.user_id
-         LEFT JOIN (SELECT user_id, COUNT(*) AS cnt FROM community_notes WHERE TRIM(text) != '' GROUP BY user_id) n
+         LEFT JOIN (SELECT user_id, COUNT(*) AS cnt FROM community_notes WHERE TRIM(text) != '' OR (images_json IS NOT NULL AND images_json != '' AND images_json != '[]') GROUP BY user_id) n
            ON i.user_id = n.user_id
          LEFT JOIN (SELECT user_id, COUNT(*) AS cnt FROM community_problems GROUP BY user_id) p
            ON i.user_id = p.user_id
@@ -3300,7 +3752,18 @@ async function handleAdminBlockUser(request, env, userId) {
   }
 
   if (purgeContent) {
+    const userImgsRes = await env.DB
+      .prepare("SELECT image_id, r2_key FROM note_images WHERE user_id = ?")
+      .bind(userId)
+      .all()
+      .catch(() => ({ results: [] }));
+    const userImgRows = userImgsRes.results || [];
+    if (userImgRows.length > 0) {
+      await deleteR2KeysSafe(env, userImgRows.map((r) => r.r2_key));
+      await purgeNoteImageCache(request.url, userImgRows.map((r) => r.image_id));
+    }
     stmts.push(
+      env.DB.prepare("DELETE FROM note_images WHERE user_id = ?").bind(userId),
       env.DB.prepare("DELETE FROM note_replies WHERE user_id = ? OR note_user_id = ?").bind(userId, userId),
       env.DB.prepare("DELETE FROM community_notes WHERE user_id = ?").bind(userId),
       env.DB.prepare("DELETE FROM problem_flags WHERE flagger_user_id = ? OR problem_user_id = ?").bind(userId, userId),
@@ -3825,6 +4288,7 @@ function classifyEndpointBucket(path) {
   if (path === "/api/identities/ping") return "/api/identities/ping";
   if (path === "/api/feedback") return "/api/feedback";
   if (path === "/api/health") return "/api/health";
+  if (path === "/api/note-images" || path.startsWith("/api/note-images/")) return "/api/note-images/*";
   if (path.startsWith("/api/sync/")) return "/api/sync/*";
   if (path.startsWith("/api/notes/")) return "/api/notes/*";
   if (path.startsWith("/api/note-replies/")) return "/api/note-replies/*";
@@ -4184,6 +4648,8 @@ async function getD1StorageAndCounts(rawDb) {
     "identities",
     "user_progress",
     "community_notes",
+    "note_images",
+    "r2_monthly_usage",
     "note_replies",
     "community_problems",
     "problem_flags",
@@ -4234,7 +4700,21 @@ async function getD1StorageAndCounts(rawDb) {
     dbSizeBytes = progressBytes;
   }
 
-  return { dbSizeBytes, progressBytes, tableCounts: counts };
+  let noteImagesBytes = 0;
+  try {
+    const row = await rawDb.prepare("SELECT COALESCE(SUM(size_bytes), 0) AS totalBytes FROM note_images").first();
+    noteImagesBytes = Number(row?.totalBytes) || 0;
+  } catch {
+    noteImagesBytes = 0;
+  }
+
+  return {
+    dbSizeBytes,
+    progressBytes,
+    noteImagesCount: counts.note_images || 0,
+    noteImagesBytes,
+    tableCounts: counts,
+  };
 }
 
 async function handleAdminMetrics(request, env, rawDb) {
@@ -4244,7 +4724,7 @@ async function handleAdminMetrics(request, env, rawDb) {
   await flushTelemetry(rawDb, true);
 
   const todayUtc = getUtcDayKey();
-  const [dailyRes, storageStats, github, cloudflareOfficial] = await Promise.all([
+  const [dailyRes, storageStats, r2Status, github, cloudflareOfficial] = await Promise.all([
     rawDb
       .prepare(
         `SELECT day_utc, requests_total, errors_4xx, errors_5xx, d1_rows_read, d1_rows_written, endpoints_json, updated_at
@@ -4255,6 +4735,7 @@ async function handleAdminMetrics(request, env, rawDb) {
       .all()
       .catch(() => ({ results: [] })),
     getD1StorageAndCounts(rawDb),
+    getR2QuotaStatus(rawDb),
     fetchGitHubMetrics(env, forceRefresh),
     fetchCloudflareOfficialAnalytics(env, forceRefresh),
   ]);
@@ -4290,6 +4771,7 @@ async function handleAdminMetrics(request, env, rawDb) {
       telemetryToday: todayRow,
       dailyHistory: daily,
       storage: storageStats,
+      r2: r2Status,
       official: cloudflareOfficial,
     },
     github,
@@ -4577,6 +5059,16 @@ export default {
         return finalize(await handleSyncLink(request, trackedEnv));
       }
 
+      if (method === "POST" && path === "/api/note-images") {
+        return finalize(await handleUploadNoteImage(request, trackedEnv, ctx));
+      }
+
+      const noteImageGetMatch = path.match(/^\/api\/note-images\/([^/]+)$/);
+      if (noteImageGetMatch && method === "GET") {
+        const imageId = decodeURIComponent(noteImageGetMatch[1]);
+        return finalize(await handleGetNoteImage(request, trackedEnv, ctx, imageId));
+      }
+
       const noteMatch = path.match(/^\/api\/notes\/([^/]+)$/);
       if (noteMatch) {
         const qId = decodeURIComponent(noteMatch[1]);
@@ -4643,11 +5135,19 @@ export default {
         }
         const qId = decodeURIComponent(adminNoteMatch[1]);
         const userId = decodeURIComponent(adminNoteMatch[2]);
+        const existingAdminNote = await trackedEnv.DB
+          .prepare("SELECT images_json FROM community_notes WHERE q_id = ? AND user_id = ?")
+          .bind(qId, userId)
+          .first();
+        const existingAdminImages = parseNoteImagesJson(existingAdminNote?.images_json);
         const now = Date.now();
         const [delRes, delRepliesRes] = await trackedEnv.DB.batch([
           trackedEnv.DB.prepare("DELETE FROM community_notes WHERE q_id = ? AND user_id = ?").bind(qId, userId),
           trackedEnv.DB.prepare("DELETE FROM note_replies WHERE q_id = ? AND note_user_id = ?").bind(qId, userId),
         ]);
+        if (existingAdminImages.length > 0) {
+          await deleteNoteImagesByIds(trackedEnv, existingAdminImages.map((img) => img.id), request.url);
+        }
         if ((delRes?.meta?.changes ?? 0) > 0 || (delRepliesRes?.meta?.changes ?? 0) > 0) {
           await bumpCommunityVersion(trackedEnv.DB, now);
           await syncDeletionToUserProgress(trackedEnv.DB, userId, qId, "note", now);

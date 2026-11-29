@@ -645,7 +645,7 @@ console.log("PASS custom simulation single and multi-year filtering");
     formatSubject: (s) => s,
   });
 
-  for (const fn of ["getQuestionCommunityNotesList", "getNoteRepliesList", "getQuestionRepliesCount"]) {
+  for (const fn of ["hasNoteContent", "getQuestionCommunityNotesList", "getNoteRepliesList", "getQuestionRepliesCount"]) {
     vm.runInContext(extractFn(fn), wisdomCtx);
   }
   vm.runInContext(app.slice(wisdomStart, wisdomEnd), wisdomCtx);

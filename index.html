@@ -461,8 +461,11 @@
                   <button type="button" class="link-btn" id="btnRefreshNotes" title="רענן הערות מהענן">🔄 רענן</button>
                 </div>
               </div>
+              <div class="note-draft-images-strip hidden" id="qNoteDraftImages"></div>
               <div class="my-note-input-row">
-                <textarea id="qNoteInput" rows="2" placeholder="כתוב הסבר, אבחנה מבדלת או כלל אצבע... (Enter לשליחה, Shift+Enter לשורה חדשה)"></textarea>
+                <textarea id="qNoteInput" rows="2" placeholder="כתוב הסבר, אבחנה מבדלת או הדבק תמונה (Ctrl+V)... (Enter לשליחה, Shift+Enter לשורה חדשה)"></textarea>
+                <input type="file" id="qNoteImageInput" accept="image/*" multiple hidden />
+                <button type="button" class="btn-ghost note-attach-btn" id="btnAttachNoteImage" title="צרף תמונה (או הדבק Ctrl+V / גרור לכאן)" aria-label="צרף תמונה להערה">📷</button>
                 <button type="button" class="btn-primary note-send-btn" id="btnSendNote" title="שלח ושמור בענן (Enter)" aria-label="שלח הערה">
                   <svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <line x1="22" y1="2" x2="11" y2="13" />

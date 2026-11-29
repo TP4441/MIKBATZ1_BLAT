@@ -7,6 +7,13 @@ binding = "DB"
 database_name = "mikbatz1-db"
 database_id = "60baa58e-1b62-4a62-9d03-999465bbc05a"
 
+[[r2_buckets]]
+binding = "NOTE_IMAGES"
+bucket_name = "mikbatz1-note-images"
+
+[vars]
+R2_PUBLIC_BASE_URL = "https://pub-51d438b6c8f6412fa7a1d9eb8ab7717b.r2.dev"
+
 # Secret required in production (set via: npx wrangler secret put ADMIN_PASSWORD)
 # For local development, create worker/.dev.vars with:
 # ADMIN_PASSWORD=your_local_password

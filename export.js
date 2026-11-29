@@ -77,14 +77,17 @@
     const myIdentity = ctx.userIdentity || { userId: "me", name: "אני", emoji: "📝" };
 
     if (notesScope === "mine") {
-      if (!myNoteText) return [];
-      const myUpdatedAt = Number(ctx.progress?.noteUpdatedAt?.[qId]) || 0;
+      const commMine = (ctx.getQuestionCommunityNotesList?.(qId) || []).find((n) => n.isMine);
+      const commMineImages = Array.isArray(commMine?.images) ? commMine.images : [];
+      if (!myNoteText && commMineImages.length === 0) return [];
+      const myUpdatedAt = Number(ctx.progress?.noteUpdatedAt?.[qId]) || Number(commMine?.updatedAt) || 0;
       return [
         {
           userId: myIdentity.userId,
           author: myIdentity.name,
           emoji: myIdentity.emoji || "📝",
-          text: myNoteText,
+          text: myNoteText || (commMine?.text || ""),
+          images: commMineImages,
           updatedAt: myUpdatedAt,
           isMine: true,
           replies: [],
@@ -399,12 +402,15 @@
     }
 
     for (const n of item.exportedNotes) {
+      const imgs = Array.isArray(n.images) ? n.images : [];
+      const imgSuffix = imgs.length > 0 ? `\n> 📷 (${imgs.length} תמונות מצורפות)` : "";
       const body = (n.text || "").trim().replace(/\n/g, "\n> ");
       const timeStr = n.updatedAt ? ` · ${formatTimestampHe(n.updatedAt)}` : "";
+      const bodyLine = body ? `\n> ${body}` : "";
       if (n.isMine) {
-        lines.push(`> [!tip] 📝 ההערה שלי (${n.emoji} ${n.author}${timeStr})\n> ${body}`);
+        lines.push(`> [!tip] 📝 ההערה שלי (${n.emoji} ${n.author}${timeStr})${bodyLine}${imgSuffix}`);
       } else {
-        lines.push(`> [!note] ${n.emoji} ${n.author}${timeStr}\n> ${body}`);
+        lines.push(`> [!note] ${n.emoji} ${n.author}${timeStr}${bodyLine}${imgSuffix}`);
       }
       if (Array.isArray(n.replies) && n.replies.length > 0) {
         for (const r of n.replies) {
@@ -788,6 +794,7 @@
         author: `${n.emoji || "💬"} ${n.author || "אנונימי"}`.trim(),
         isMine: Boolean(n.isMine),
         text: n.text,
+        images: Array.isArray(n.images) ? n.images : [],
         updatedAt: n.updatedAt || 0,
         replies: (n.replies || []).map((r) => ({
           author: `${r.emoji || "💬"} ${r.author || "אנונימי"}`.trim(),

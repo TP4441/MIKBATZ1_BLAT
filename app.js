@@ -402,7 +402,13 @@
   let noteSyncState = "synced";
   let problemSyncState = "synced";
   let activeProblemModalQId = null;
+  const MAX_NOTE_IMAGES = 3;
+  const MAX_NOTE_IMAGE_BYTES = 350 * 1024;
+  let noteImagesBaseUrl = "";
+  let r2QuotaBlocked = false;
+  let r2QuotaReason = "";
   const noteDrafts = {}; // qId -> unsent draft text
+  const noteImageDrafts = {}; // qId -> Array<{ kind: "remote"|"local", ... }>
   const editingNoteQIds = new Set();
   let activeReplyComposer = null; // { qId, noteUserId, parentReplyId, replyToAuthor, editReplyId, draft }
   const pendingDirtyQIds = new Set();
@@ -1644,20 +1650,313 @@
     return progress.notes[qId] || "";
   }
 
+  function hasNoteContent(noteObj) {
+    if (!noteObj || typeof noteObj !== "object") return false;
+    const hasText = typeof noteObj.text === "string" && noteObj.text.trim().length > 0;
+    const hasImages = Array.isArray(noteObj.images) && noteObj.images.length > 0;
+    return hasText || hasImages;
+  }
+
+  function getNoteImageUrl(img) {
+    if (!img) return "";
+    const id = typeof img === "string" ? img : String(img.id || "").trim();
+    if (!id) return "";
+    const ext = img.ext && img.ext !== "webp" ? String(img.ext) : "webp";
+    if (noteImagesBaseUrl) {
+      return `${noteImagesBaseUrl}/notes/${encodeURIComponent(id)}.${ext}`;
+    }
+    if (isCloudApiConfigured()) {
+      return `${CLOUD_API_BASE}/api/note-images/${encodeURIComponent(id)}`;
+    }
+    return "";
+  }
+
+  function formatNoteImageBytes(bytes) {
+    const kb = Math.max(1, Math.round((Number(bytes) || 0) / 1024));
+    return `${kb} KB`;
+  }
+
+  function revokeNoteImageDraftUrls(items) {
+    if (!Array.isArray(items)) return;
+    items.forEach((item) => {
+      if (item && item.kind === "local" && item.previewUrl) {
+        try {
+          URL.revokeObjectURL(item.previewUrl);
+        } catch {}
+      }
+    });
+  }
+
+  async function loadImageSourceForCanvas(file) {
+    if (typeof createImageBitmap === "function") {
+      try {
+        const bmp = await createImageBitmap(file);
+        return {
+          source: bmp,
+          width: bmp.width,
+          height: bmp.height,
+          cleanup: () => {
+            try { bmp.close(); } catch {}
+          },
+        };
+      } catch {
+        // Fallback to HTMLImageElement below
+      }
+    }
+    const objUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const elImg = new Image();
+        elImg.onload = () => resolve(elImg);
+        elImg.onerror = () => reject(new Error("לא ניתן לקרוא את קובץ התמונה"));
+        elImg.src = objUrl;
+      });
+      return {
+        source: img,
+        width: img.naturalWidth || img.width,
+        height: img.naturalHeight || img.height,
+        cleanup: () => {
+          try { URL.revokeObjectURL(objUrl); } catch {}
+        },
+      };
+    } catch (err) {
+      try { URL.revokeObjectURL(objUrl); } catch {}
+      throw err;
+    }
+  }
+
+  function canvasToBlobAsync(canvas, mime, quality) {
+    return new Promise((resolve) => {
+      canvas.toBlob((blob) => resolve(blob), mime, quality);
+    });
+  }
+
+  async function compressNoteImageFile(file) {
+    const loaded = await loadImageSourceForCanvas(file);
+    try {
+      const passes = [
+        { maxDim: 1400, quality: 0.8 },
+        { maxDim: 1100, quality: 0.68 },
+        { maxDim: 900, quality: 0.56 },
+      ];
+      let bestBlob = null;
+      let bestW = loaded.width;
+      let bestH = loaded.height;
+
+      for (const pass of passes) {
+        const scale = Math.min(1, pass.maxDim / Math.max(loaded.width, loaded.height, 1));
+        const w = Math.max(1, Math.round(loaded.width * scale));
+        const h = Math.max(1, Math.round(loaded.height * scale));
+        const canvas = document.createElement("canvas");
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext("2d");
+        ctx.drawImage(loaded.source, 0, 0, w, h);
+
+        let blob = await canvasToBlobAsync(canvas, "image/webp", pass.quality);
+        if (!blob || blob.type !== "image/webp") {
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, w, h);
+          ctx.drawImage(loaded.source, 0, 0, w, h);
+          blob = await canvasToBlobAsync(canvas, "image/jpeg", Math.min(0.85, pass.quality + 0.06));
+        }
+        if (!blob) continue;
+
+        bestBlob = blob;
+        bestW = w;
+        bestH = h;
+        if (blob.size <= 300 * 1024) break;
+      }
+
+      if (!bestBlob) {
+        throw new Error("דחיסת התמונה נכשלה");
+      }
+      if (bestBlob.size > MAX_NOTE_IMAGE_BYTES) {
+        throw new Error("התמונה גדולה מדי גם לאחר דחיסה (מקסימום 350 KB)");
+      }
+      return {
+        blob: bestBlob,
+        width: bestW,
+        height: bestH,
+        bytes: bestBlob.size,
+        previewUrl: URL.createObjectURL(bestBlob),
+        mime: bestBlob.type || "image/webp",
+      };
+    } finally {
+      loaded.cleanup();
+    }
+  }
+
+  async function addFilesToNoteDraft(qId, fileList, onUpdated) {
+    if (!qId || !fileList || fileList.length === 0) return;
+    if (r2QuotaBlocked) {
+      showToast(`🚫 ${r2QuotaReason || "העלאת תמונות חסומה זמנית — האתר הגיע למכסת ה-R2 החינמית."}`);
+      return;
+    }
+    const files = Array.from(fileList).filter(
+      (f) => f && (String(f.type || "").startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(f.name || ""))
+    );
+    if (files.length === 0) return;
+
+    if (!Array.isArray(noteImageDrafts[qId])) {
+      noteImageDrafts[qId] = [];
+    }
+    const existingCount = noteImageDrafts[qId].length;
+    const slotsLeft = MAX_NOTE_IMAGES - existingCount;
+    if (slotsLeft <= 0) {
+      showToast(`🖼️ ניתן לצרף עד ${MAX_NOTE_IMAGES} תמונות להערה.`);
+      return;
+    }
+
+    const toProcess = files.slice(0, slotsLeft);
+    if (files.length > slotsLeft) {
+      showToast(`🖼️ נוספו ${slotsLeft} תמונות (מקסימום ${MAX_NOTE_IMAGES} להערה).`);
+    }
+
+    for (const file of toProcess) {
+      try {
+        const compressed = await compressNoteImageFile(file);
+        if (!Array.isArray(noteImageDrafts[qId])) noteImageDrafts[qId] = [];
+        if (noteImageDrafts[qId].length >= MAX_NOTE_IMAGES) {
+          URL.revokeObjectURL(compressed.previewUrl);
+          break;
+        }
+        noteImageDrafts[qId].push({
+          kind: "local",
+          tempId: `tmp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
+          blob: compressed.blob,
+          previewUrl: compressed.previewUrl,
+          w: compressed.width,
+          h: compressed.height,
+          bytes: compressed.bytes,
+          mime: compressed.mime,
+        });
+      } catch (err) {
+        showToast(`⚠️ ${err?.message || "שגיאה בעיבוד התמונה"}`);
+      }
+    }
+
+    if (typeof onUpdated === "function") {
+      onUpdated();
+    } else {
+      refreshActiveNotesUI(qId, true);
+    }
+  }
+
+  function renderNoteDraftImagesStrip(stripEl, qId, onChanged) {
+    if (!stripEl) return;
+    const items = Array.isArray(noteImageDrafts[qId]) ? noteImageDrafts[qId] : [];
+    stripEl.innerHTML = "";
+    stripEl.classList.toggle("hidden", items.length === 0);
+    if (items.length === 0) return;
+
+    items.forEach((item, idx) => {
+      const thumb = document.createElement("div");
+      thumb.className = "note-draft-img-item";
+
+      const img = document.createElement("img");
+      img.className = "note-draft-img-thumb";
+      img.src = item.kind === "local" ? item.previewUrl : getNoteImageUrl(item);
+      img.alt = `תמונה מצורפת ${idx + 1}`;
+      img.onclick = () => openLightbox(img.src, `תצוגה מקדימה (${formatNoteImageBytes(item.bytes)})`);
+
+      const sizeBadge = document.createElement("span");
+      sizeBadge.className = "note-draft-img-size";
+      sizeBadge.textContent = formatNoteImageBytes(item.bytes);
+
+      const removeBtn = document.createElement("button");
+      removeBtn.type = "button";
+      removeBtn.className = "note-draft-img-remove";
+      removeBtn.title = "הסר תמונה";
+      removeBtn.setAttribute("aria-label", "הסר תמונה");
+      removeBtn.textContent = "✕";
+      removeBtn.onclick = () => {
+        const list = noteImageDrafts[qId];
+        if (!Array.isArray(list)) return;
+        const removed = list.splice(idx, 1);
+        revokeNoteImageDraftUrls(removed);
+        if (list.length === 0) delete noteImageDrafts[qId];
+        if (typeof onChanged === "function") onChanged();
+        else refreshActiveNotesUI(qId, true);
+      };
+
+      thumb.append(img, sizeBadge, removeBtn);
+      stripEl.appendChild(thumb);
+    });
+  }
+
+  function createNoteImagesGridEl(images, captionPrefix = "תמונה מהערה") {
+    if (!Array.isArray(images) || images.length === 0) return null;
+    const grid = document.createElement("div");
+    grid.className = "community-note-images";
+    images.forEach((imgObj, idx) => {
+      const url = getNoteImageUrl(imgObj);
+      if (!url) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "community-note-img-btn";
+      btn.title = "לחץ להגדלה";
+      btn.setAttribute("aria-label", `${captionPrefix} ${idx + 1}`);
+
+      const img = document.createElement("img");
+      img.className = "community-note-img-thumb";
+      img.loading = "lazy";
+      img.decoding = "async";
+      img.src = url;
+      img.alt = `${captionPrefix} ${idx + 1}`;
+
+      const zoomHint = document.createElement("span");
+      zoomHint.className = "community-note-img-zoom";
+      zoomHint.setAttribute("aria-hidden", "true");
+      zoomHint.textContent = "🔍";
+
+      btn.onclick = () => openLightbox(url, `${captionPrefix}${images.length > 1 ? ` (${idx + 1}/${images.length})` : ""}`);
+      btn.append(img, zoomHint);
+      grid.appendChild(btn);
+    });
+    return grid.children.length > 0 ? grid : null;
+  }
+
+  async function uploadNoteImageBlob(qId, item) {
+    if (!isCloudApiConfigured()) {
+      throw new Error("שרת הענן אינו מוגדר להעלאת תמונות");
+    }
+    const res = await fetch(`${CLOUD_API_BASE}/api/note-images`, {
+      method: "POST",
+      headers: {
+        "Content-Type": item.mime || "image/webp",
+        "X-User-Id": userIdentity.userId,
+        "X-Client-Secret": userIdentity.clientSecret,
+        "X-Question-Id": qId,
+        "X-Image-Width": String(item.w || 0),
+        "X-Image-Height": String(item.h || 0),
+      },
+      body: item.blob,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || !data?.ok || !data?.image?.id) {
+      if (data?.quotaExceeded) {
+        r2QuotaBlocked = true;
+        r2QuotaReason = data.error || "";
+      }
+      throw new Error(data?.error || `שגיאה בהעלאת תמונה (${res.status})`);
+    }
+    return data.image;
+  }
+
   function getQuestionCommunityNotesList(qId) {
     const byUser = communityNotes[qId];
     const list = [];
     if (byUser && typeof byUser === "object") {
       Object.entries(byUser).forEach(([uid, noteObj]) => {
-        if (!noteObj || typeof noteObj.text !== "string") return;
-        const text = noteObj.text.trim();
-        if (!text) return;
+        if (!hasNoteContent(noteObj)) return;
         list.push({
           userId: uid,
           author: noteObj.author || "אנונימי",
           emoji: noteObj.emoji || "💬",
           category: noteObj.category || "",
-          text: noteObj.text,
+          text: typeof noteObj.text === "string" ? noteObj.text : "",
+          images: Array.isArray(noteObj.images) ? noteObj.images : [],
           updatedAt: Number(noteObj.updatedAt) || 0,
           isMine: uid === userIdentity.userId,
         });
@@ -1912,7 +2211,8 @@
 
   function updateNoteSyncBadgeFor(statusEl, curQId) {
     if (!statusEl) return;
-    const hasDraft = Boolean(curQId && ((noteDrafts[curQId] || "").trim().length > 0 || editingNoteQIds.has(curQId)));
+    const hasImageDraft = Boolean(curQId && Array.isArray(noteImageDrafts[curQId]) && noteImageDrafts[curQId].length > 0);
+    const hasDraft = Boolean(curQId && ((noteDrafts[curQId] || "").trim().length > 0 || hasImageDraft || editingNoteQIds.has(curQId)));
     if (noteSyncState === "saving") statusEl.textContent = "שומר לענן... ⏳";
     else if (hasDraft) statusEl.textContent = "טיוטה · לחץ Enter לשליחה";
     else if (noteSyncState === "offline") statusEl.textContent = "שמור מקומית (אופליין) 💾";
@@ -1926,8 +2226,16 @@
   }
 
   function startEditMyNote(qId) {
-    const existing = communityNotes[qId]?.[userIdentity.userId]?.text || "";
+    const existingNote = communityNotes[qId]?.[userIdentity.userId];
+    const existing = existingNote?.text || "";
     noteDrafts[qId] = existing;
+    revokeNoteImageDraftUrls(noteImageDrafts[qId]);
+    const existingImgs = Array.isArray(existingNote?.images) ? existingNote.images : [];
+    if (existingImgs.length > 0) {
+      noteImageDrafts[qId] = existingImgs.map((img) => ({ kind: "remote", ...img }));
+    } else {
+      delete noteImageDrafts[qId];
+    }
     editingNoteQIds.add(qId);
     if (isSimReviewNotesActive()) simReviewState.notesExpanded = true;
     else if (isStudyMode(currentMode)) notesExpanded = true;
@@ -1942,12 +2250,16 @@
   function cancelEditMyNote(qId) {
     editingNoteQIds.delete(qId);
     delete noteDrafts[qId];
+    revokeNoteImageDraftUrls(noteImageDrafts[qId]);
+    delete noteImageDrafts[qId];
     refreshActiveNotesUI(qId, false);
   }
 
   async function deleteMyNote(qId) {
     editingNoteQIds.delete(qId);
     delete noteDrafts[qId];
+    revokeNoteImageDraftUrls(noteImageDrafts[qId]);
+    delete noteImageDrafts[qId];
     delete progress.notes[qId];
     if (!progress.noteUpdatedAt) progress.noteUpdatedAt = {};
     progress.noteUpdatedAt[qId] = Date.now();
@@ -1983,20 +2295,60 @@
     if (!q || !inputEl) return;
     const rawText = inputEl.value;
     const trimmed = rawText.trim();
+    const draftImgs = Array.isArray(noteImageDrafts[q.id]) ? noteImageDrafts[q.id] : [];
     const isEditing = editingNoteQIds.has(q.id);
 
-    if (!trimmed) {
+    if (!trimmed && draftImgs.length === 0) {
       if (isEditing) {
         await deleteMyNote(q.id);
       } else {
-        showToast("✏️ כתוב הערה לפני השליחה.");
+        showToast("✏️ כתוב הערה או צרף תמונה לפני השליחה.");
         inputEl.focus();
       }
       return;
     }
 
+    const localImgs = draftImgs.filter((item) => item.kind === "local");
+    let finalImages = [];
+    if (localImgs.length > 0) {
+      noteSyncState = "saving";
+      updateNoteSyncBadge();
+      try {
+        const uploadedMap = new Map();
+        await Promise.all(
+          localImgs.map(async (item) => {
+            const uploaded = await uploadNoteImageBlob(q.id, item);
+            uploadedMap.set(item.tempId, uploaded);
+          })
+        );
+        finalImages = draftImgs.map((item) => {
+          if (item.kind === "local") {
+            return uploadedMap.get(item.tempId);
+          }
+          const out = { id: item.id, w: item.w || 0, h: item.h || 0, bytes: item.bytes || 0 };
+          if (item.ext && item.ext !== "webp") out.ext = item.ext;
+          return out;
+        });
+      } catch (err) {
+        noteSyncState = "error";
+        updateNoteSyncBadge();
+        showToast(`⚠️ ${err?.message || "העלאת התמונה נכשלה"}`);
+        return;
+      }
+    } else {
+      finalImages = draftImgs.map((item) => {
+        const out = { id: item.id, w: item.w || 0, h: item.h || 0, bytes: item.bytes || 0 };
+        if (item.ext && item.ext !== "webp") out.ext = item.ext;
+        return out;
+      });
+    }
+
     identityNeedsCloudCheck = false;
-    progress.notes[q.id] = rawText;
+    if (trimmed) {
+      progress.notes[q.id] = rawText;
+    } else {
+      delete progress.notes[q.id];
+    }
     if (!progress.noteUpdatedAt) progress.noteUpdatedAt = {};
     progress.noteUpdatedAt[q.id] = Date.now();
     saveProgress();
@@ -2009,10 +2361,13 @@
       emoji: userIdentity.emoji,
       category: userIdentity.category,
       text: rawText,
+      images: finalImages,
       updatedAt: Date.now(),
     };
 
     delete noteDrafts[q.id];
+    revokeNoteImageDraftUrls(noteImageDrafts[q.id]);
+    delete noteImageDrafts[q.id];
     editingNoteQIds.delete(q.id);
     inputEl.value = "";
 
@@ -2029,7 +2384,19 @@
     }
   }
 
-  function bindNoteEditorEvents({ toggleBtn, refreshBtn, cancelBtn, inputEl, sendBtn, getQuestion, onToggle }) {
+  function bindNoteEditorEvents({
+    toggleBtn,
+    refreshBtn,
+    cancelBtn,
+    inputEl,
+    sendBtn,
+    attachBtn,
+    fileInputEl,
+    editorWrapEl,
+    getQuestion,
+    onToggle,
+    onImagesUpdated,
+  }) {
     if (toggleBtn && onToggle) {
       toggleBtn.onclick = onToggle;
     }
@@ -2044,14 +2411,68 @@
         if (q) cancelEditMyNote(q.id);
       };
     }
+    if (attachBtn && fileInputEl) {
+      attachBtn.onclick = () => {
+        fileInputEl.value = "";
+        fileInputEl.click();
+      };
+      fileInputEl.onchange = () => {
+        const q = getQuestion();
+        if (q && fileInputEl.files?.length) {
+          addFilesToNoteDraft(q.id, fileInputEl.files, onImagesUpdated);
+        }
+        fileInputEl.value = "";
+      };
+    }
+    const dropHost = editorWrapEl || inputEl?.closest(".my-note-editor");
+    if (dropHost) {
+      dropHost.ondragover = (e) => {
+        if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes("Files")) {
+          e.preventDefault();
+          dropHost.classList.add("is-drag-over");
+        }
+      };
+      dropHost.ondragleave = (e) => {
+        if (!dropHost.contains(e.relatedTarget)) {
+          dropHost.classList.remove("is-drag-over");
+        }
+      };
+      dropHost.ondrop = (e) => {
+        dropHost.classList.remove("is-drag-over");
+        const files = e.dataTransfer?.files;
+        if (!files || files.length === 0) return;
+        const hasImg = Array.from(files).some((f) => String(f.type || "").startsWith("image/"));
+        if (!hasImg) return;
+        e.preventDefault();
+        const q = getQuestion();
+        if (q) addFilesToNoteDraft(q.id, files, onImagesUpdated);
+      };
+    }
     if (!inputEl) return;
 
-    inputEl.addEventListener("input", (e) => {
+    inputEl.oninput = (e) => {
       const q = getQuestion();
       if (!q) return;
       noteDrafts[q.id] = e.target.value;
       updateNoteSyncBadge();
-    });
+    };
+
+    inputEl.onpaste = (e) => {
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      const imageFiles = [];
+      for (const item of items) {
+        if (item.kind === "file" && String(item.type || "").startsWith("image/")) {
+          const f = item.getAsFile();
+          if (f) imageFiles.push(f);
+        }
+      }
+      if (imageFiles.length > 0) {
+        e.preventDefault();
+        const q = getQuestion();
+        if (q) addFilesToNoteDraft(q.id, imageFiles, onImagesUpdated);
+      }
+    };
 
     let lastNoteShiftDown = false;
     let lastNoteEnterSubmitAt = 0;
@@ -2064,25 +2485,25 @@
       if (q) submitNoteFor(q, inputEl);
     }
 
-    inputEl.addEventListener("keydown", (e) => {
+    inputEl.onkeydown = (e) => {
       lastNoteShiftDown = e.shiftKey;
       const isEnter = e.key === "Enter" || e.code === "Enter" || e.code === "NumpadEnter" || e.keyCode === 13;
       if (isEnter && !e.shiftKey && !e.isComposing) {
         e.preventDefault();
         triggerEnterSubmit();
       }
-    });
+    };
 
-    inputEl.addEventListener("keyup", (e) => {
+    inputEl.onkeyup = (e) => {
       lastNoteShiftDown = e.shiftKey;
-    });
+    };
 
-    inputEl.addEventListener("beforeinput", (e) => {
+    inputEl.onbeforeinput = (e) => {
       if ((e.inputType === "insertLineBreak" || (e.inputType === "insertText" && e.data === "\n")) && !lastNoteShiftDown) {
         e.preventDefault();
         triggerEnterSubmit();
       }
-    });
+    };
 
     if (sendBtn) {
       sendBtn.onclick = () => {
@@ -2270,7 +2691,14 @@
         textDiv.className = "community-note-text";
         textDiv.textContent = n.text;
 
-        card.append(head, textDiv);
+        card.append(head);
+        if (n.text && n.text.trim()) {
+          card.appendChild(textDiv);
+        }
+        const imagesGrid = createNoteImagesGridEl(n.images, `תמונה בהערה של ${n.author}`);
+        if (imagesGrid) {
+          card.appendChild(imagesGrid);
+        }
 
         const isReplyingDirectlyToNote =
           activeReplyComposer &&
@@ -2399,6 +2827,7 @@
     if (!(preserveFocus && document.activeElement === refs.inputEl)) {
       refs.inputEl.value = noteDrafts[q.id] ?? "";
     }
+    renderNoteDraftImagesStrip(refs.draftImagesEl, q.id);
     updateNoteSyncBadgeFor(refs.syncStatusEl, q.id);
   }
 
@@ -2415,6 +2844,7 @@
         cancelEditBtn: el("btnCancelEditNote"),
         syncStatusEl: el("noteSyncStatus"),
         inputEl: el("qNoteInput"),
+        draftImagesEl: el("qNoteDraftImages"),
       },
       {
         expanded: notesExpanded,
@@ -2440,6 +2870,7 @@
         cancelEditBtn: el("btnSimReviewCancelEditNote"),
         syncStatusEl: el("simReviewNoteSyncStatus"),
         inputEl: el("simReviewNoteInput"),
+        draftImagesEl: el("simReviewNoteDraftImages"),
       },
       {
         expanded: simReviewState.notesExpanded,
@@ -2472,7 +2903,7 @@
       if (!byUser || typeof byUser !== "object") return;
       merged[qId] = {};
       Object.entries(byUser).forEach(([uid, noteObj]) => {
-        if (noteObj && typeof noteObj.text === "string" && noteObj.text.trim()) {
+        if (hasNoteContent(noteObj)) {
           merged[qId][uid] = { ...noteObj };
         }
       });
@@ -2483,7 +2914,7 @@
     pendingDirtyQIds.forEach((qId) => {
       const localMine = communityNotes[qId]?.[userIdentity.userId];
       if (!merged[qId]) merged[qId] = {};
-      if (localMine && localMine.text && localMine.text.trim()) {
+      if (hasNoteContent(localMine)) {
         merged[qId][userIdentity.userId] = { ...localMine };
       } else {
         delete merged[qId][userIdentity.userId];
@@ -2987,6 +3418,13 @@
         const res = await fetch(`${CLOUD_API_BASE}/api/bootstrap`, { cache: "no-store" });
         if (res.ok) {
           const data = await res.json();
+          if (typeof data?.noteImagesBaseUrl === "string") {
+            noteImagesBaseUrl = data.noteImagesBaseUrl.trim().replace(/\/+$/, "");
+          }
+          if (typeof data?.r2QuotaBlocked === "boolean") {
+            r2QuotaBlocked = data.r2QuotaBlocked;
+            r2QuotaReason = typeof data?.r2QuotaReason === "string" ? data.r2QuotaReason : "";
+          }
           return {
             source: "cloud",
             communityVersion: Number(data?.communityVersion) || 0,
@@ -3077,7 +3515,7 @@
         Object.keys(progress.notes).forEach((qId) => {
           if (pendingDirtyQIds.has(qId)) return;
           const cloudMine = communityNotes[qId]?.[userIdentity.userId];
-          if (!cloudMine || typeof cloudMine.text !== "string" || !cloudMine.text.trim()) {
+          if (!hasNoteContent(cloudMine)) {
             delete progress.notes[qId];
             progressReconciled = true;
           }
@@ -4047,18 +4485,20 @@
             try {
               const url = `${CLOUD_API_BASE}/api/notes/${encodeURIComponent(qId)}`;
               let res;
-              if (entry && entry.text && entry.text.trim()) {
+              if (hasNoteContent(entry)) {
+                const payloadBody = {
+                  userId: userIdentity.userId,
+                  clientSecret: userIdentity.clientSecret,
+                  author: userIdentity.name,
+                  emoji: userIdentity.emoji,
+                  category: userIdentity.category,
+                  text: typeof entry.text === "string" ? entry.text : "",
+                  images: Array.isArray(entry.images) ? entry.images : [],
+                };
                 res = await fetch(url, {
                   method: "PUT",
                   headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    userId: userIdentity.userId,
-                    clientSecret: userIdentity.clientSecret,
-                    author: userIdentity.name,
-                    emoji: userIdentity.emoji,
-                    category: userIdentity.category,
-                    text: entry.text,
-                  }),
+                  body: JSON.stringify(payloadBody),
                 });
                 if (res.status === 409) {
                   await registerIdentityPing(false);
@@ -4067,17 +4507,13 @@
                     communityNotes[qId][userIdentity.userId].emoji = userIdentity.emoji;
                     communityNotes[qId][userIdentity.userId].category = userIdentity.category;
                   }
+                  payloadBody.author = userIdentity.name;
+                  payloadBody.emoji = userIdentity.emoji;
+                  payloadBody.category = userIdentity.category;
                   res = await fetch(url, {
                     method: "PUT",
                     headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({
-                      userId: userIdentity.userId,
-                      clientSecret: userIdentity.clientSecret,
-                      author: userIdentity.name,
-                      emoji: userIdentity.emoji,
-                      category: userIdentity.category,
-                      text: entry.text,
-                    }),
+                    body: JSON.stringify(payloadBody),
                   });
                 }
               } else {
@@ -7236,8 +7672,11 @@
                 <button type="button" class="link-btn" id="btnSimReviewRefreshNotes" title="רענן הערות מהענן">🔄 רענן</button>
               </div>
             </div>
+            <div class="note-draft-images-strip hidden" id="simReviewNoteDraftImages"></div>
             <div class="my-note-input-row">
-              <textarea id="simReviewNoteInput" rows="2" placeholder="כתוב הסבר, אבחנה מבדלת או כלל אצבע... (Enter לשליחה, Shift+Enter לשורה חדשה)"></textarea>
+              <textarea id="simReviewNoteInput" rows="2" placeholder="כתוב הסבר, אבחנה מבדלת או הדבק תמונה (Ctrl+V)... (Enter לשליחה, Shift+Enter לשורה חדשה)"></textarea>
+              <input type="file" id="simReviewNoteImageInput" accept="image/*" multiple hidden />
+              <button type="button" class="btn-ghost note-attach-btn" id="btnSimReviewAttachNoteImage" title="צרף תמונה (או הדבק Ctrl+V / גרור לכאן)" aria-label="צרף תמונה להערה">📷</button>
               <button type="button" class="btn-primary note-send-btn" id="btnSimReviewSendNote" title="שלח ושמור בענן (Enter)" aria-label="שלח הערה">
                 <svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <line x1="22" y1="2" x2="11" y2="13" />
@@ -7499,6 +7938,8 @@
       cancelBtn: el("btnSimReviewCancelEditNote"),
       inputEl: el("simReviewNoteInput"),
       sendBtn: el("btnSimReviewSendNote"),
+      attachBtn: el("btnSimReviewAttachNoteImage"),
+      fileInputEl: el("simReviewNoteImageInput"),
       getQuestion: getActiveSimReviewQuestion,
       onToggle: () => {
         simReviewState.notesExpanded = !simReviewState.notesExpanded;
@@ -8316,7 +8757,14 @@
     textDiv.dir = "auto";
     appendHighlightedText(textDiv, n.text, wisdomState.search);
 
-    card.append(head, textDiv);
+    card.append(head);
+    if (n.text && n.text.trim()) {
+      card.appendChild(textDiv);
+    }
+    const wisdomImgsGrid = createNoteImagesGridEl(n.images, `תמונה בהערה של ${n.author}`);
+    if (wisdomImgsGrid) {
+      card.appendChild(wisdomImgsGrid);
+    }
 
     const isReplyingDirectlyToNote =
       activeReplyComposer &&
@@ -8471,7 +8919,7 @@
       const ta = document.createElement("textarea");
       ta.className = "wisdom-note-textarea";
       ta.rows = 3;
-      ta.placeholder = "כתוב הערה משלך... (Enter לשליחה, Shift+Enter לשורה חדשה)";
+      ta.placeholder = "כתוב הערה משלך או הדבק תמונה (Ctrl+V)... (Enter לשליחה, Shift+Enter לשורה חדשה)";
       ta.value = noteDrafts[q.id] ?? (communityNotes[q.id]?.[userIdentity.userId]?.text || "");
       ta.addEventListener("input", () => {
         noteDrafts[q.id] = ta.value;
@@ -8488,18 +8936,84 @@
         }
       });
 
+      const draftStrip = document.createElement("div");
+      draftStrip.className = "note-draft-images-strip hidden";
+      const refreshWisdomStrip = () => renderNoteDraftImagesStrip(draftStrip, q.id, refreshWisdomStrip);
+      refreshWisdomStrip();
+
+      ta.addEventListener("paste", (e) => {
+        const items = e.clipboardData?.items;
+        if (!items) return;
+        const imageFiles = [];
+        for (const item of items) {
+          if (item.kind === "file" && String(item.type || "").startsWith("image/")) {
+            const f = item.getAsFile();
+            if (f) imageFiles.push(f);
+          }
+        }
+        if (imageFiles.length > 0) {
+          e.preventDefault();
+          addFilesToNoteDraft(q.id, imageFiles, refreshWisdomStrip);
+        }
+      });
+
+      editor.addEventListener("dragover", (e) => {
+        if (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes("Files")) {
+          e.preventDefault();
+          editor.classList.add("is-drag-over");
+        }
+      });
+      editor.addEventListener("dragleave", (e) => {
+        if (!editor.contains(e.relatedTarget)) {
+          editor.classList.remove("is-drag-over");
+        }
+      });
+      editor.addEventListener("drop", (e) => {
+        editor.classList.remove("is-drag-over");
+        const files = e.dataTransfer?.files;
+        if (!files || files.length === 0) return;
+        const hasImg = Array.from(files).some((f) => String(f.type || "").startsWith("image/"));
+        if (!hasImg) return;
+        e.preventDefault();
+        addFilesToNoteDraft(q.id, files, refreshWisdomStrip);
+      });
+
+      const fileInput = document.createElement("input");
+      fileInput.type = "file";
+      fileInput.accept = "image/*";
+      fileInput.multiple = true;
+      fileInput.hidden = true;
+      fileInput.onchange = () => {
+        if (fileInput.files?.length) {
+          addFilesToNoteDraft(q.id, fileInput.files, refreshWisdomStrip);
+        }
+        fileInput.value = "";
+      };
+
+      const attachBtn = document.createElement("button");
+      attachBtn.type = "button";
+      attachBtn.className = "btn-ghost btn-sm note-attach-btn";
+      attachBtn.title = "צרף תמונה (או הדבק Ctrl+V / גרור לכאן)";
+      attachBtn.setAttribute("aria-label", "צרף תמונה להערה");
+      attachBtn.textContent = "📷 צרף תמונה";
+      attachBtn.onclick = () => {
+        fileInput.value = "";
+        fileInput.click();
+      };
+
       const actionsRow = document.createElement("div");
       actionsRow.style.display = "flex";
-      actionsRow.style.justifyContent = "flex-end";
+      actionsRow.style.justifyContent = "space-between";
+      actionsRow.style.alignItems = "center";
       actionsRow.style.gap = "6px";
       const saveBtn = document.createElement("button");
       saveBtn.type = "button";
       saveBtn.className = "btn-primary btn-sm";
       saveBtn.textContent = "💾 שמור הערה";
       saveBtn.onclick = () => submitNoteFor(q, ta);
-      actionsRow.appendChild(saveBtn);
+      actionsRow.append(attachBtn, fileInput, saveBtn);
 
-      editor.append(edHead, ta, actionsRow);
+      editor.append(edHead, draftStrip, ta, actionsRow);
       notesCell.appendChild(editor);
     }
 
@@ -10031,6 +10545,8 @@
       cancelBtn: el("btnCancelEditNote"),
       inputEl: el("qNoteInput"),
       sendBtn: el("btnSendNote"),
+      attachBtn: el("btnAttachNoteImage"),
+      fileInputEl: el("qNoteImageInput"),
       getQuestion: () => (filteredList.length > 0 ? filteredList[currentIndex] : null),
       onToggle: () => toggleNotesDrawer(),
     });
@@ -12639,6 +13155,21 @@
       ? `<div class="muted" style="font-size:0.78rem;color:var(--warning-ink);">⚠️ שגיאה בשליפת Cloudflare GraphQL (${escapeHtml(official.error || "שגיאה")}) — מוצגים נתוני טלמטריה פנימיים.</div>`
       : "";
 
+    const r2 = cf.r2 || {};
+    const r2StorageUsed = Number(r2.storageBytes ?? storage.noteImagesBytes) || 0;
+    const r2StorageLimit = Number(r2.storageLimit) || 10 * 1024 * 1024 * 1024;
+    const r2StorageHardCap = Number(r2.storageHardCap) || Math.floor(9.5 * 1024 * 1024 * 1024);
+    const r2ClassAUsed = Number(r2.classAOps) || 0;
+    const r2ClassALimit = Number(r2.classALimit) || 1000000;
+    const r2ClassAHardCap = Number(r2.classAHardCap) || 950000;
+    const r2ClassBUsed = Number(r2.classBOps) || 0;
+    const r2ClassBLimit = Number(r2.classBLimit) || 10000000;
+    const r2ClassBHardCap = Number(r2.classBHardCap) || 9500000;
+    const r2Blocked = Boolean(r2.blocked);
+    const r2StatusPill = r2Blocked
+      ? `<span class="admin-source-pill warn">🚫 חסום אוטומטית (הגיע למכסה)</span>`
+      : `<span class="admin-source-pill ok">✓ פעיל · הגנה אוטומטית ב-95%</span>`;
+
     contentEl.innerHTML = `
       <section class="admin-section-card">
         <div class="admin-section-head">
@@ -12688,6 +13219,40 @@
           <summary>🧱 כמות רשומות לפי טבלה ב-D1 (נפח התקדמות משתמשים: ${escapeHtml(formatCompactBytes(storage.progressBytes || 0))})</summary>
           <div class="admin-tables-grid" style="margin-top:8px;">${tableCountsHtml}</div>
         </details>
+      </section>
+
+      <section class="admin-section-card">
+        <div class="admin-section-head">
+          <h3>🪣 Cloudflare R2 — מכסות אחסון ופעולות חודשיות (${escapeHtml(r2.monthUtc || "חודש נוכחי")})</h3>
+          ${r2StatusPill}
+        </div>
+        <div class="admin-quota-grid">
+          ${renderQuotaCardHtml({
+            label: `🖼️ נפח תמונות R2 (${Number(r2.imagesCount ?? storage.noteImagesCount ?? 0).toLocaleString()} תמונות)`,
+            used: r2StorageUsed,
+            limit: r2StorageLimit,
+            usedLabel: formatCompactBytes(r2StorageUsed),
+            limitLabel: `${formatCompactBytes(r2StorageLimit)} (חסימה: ${formatCompactBytes(r2StorageHardCap)})`,
+          })}
+          ${renderQuotaCardHtml({
+            label: "📤 פעולות כתיבה החודש (Class A)",
+            used: r2ClassAUsed,
+            limit: r2ClassALimit,
+            usedLabel: Number(r2ClassAUsed).toLocaleString(),
+            limitLabel: `${Number(r2ClassALimit).toLocaleString()} (חסימה: ${Number(r2ClassAHardCap).toLocaleString()})`,
+          })}
+          ${renderQuotaCardHtml({
+            label: "📥 פעולות קריאה החודש דרך Worker (Class B)",
+            used: r2ClassBUsed,
+            limit: r2ClassBLimit,
+            usedLabel: Number(r2ClassBUsed).toLocaleString(),
+            limitLabel: `${Number(r2ClassBLimit).toLocaleString()} (חסימה: ${Number(r2ClassBHardCap).toLocaleString()})`,
+          })}
+        </div>
+        <div class="muted" style="font-size:0.78rem;margin-top:6px;">
+          🛡️ האתר חוסם אוטומטית העלאת תמונות חדשות בהגעה ל-95% מהמכסה החינמית (9.5 GB אחסון, 950K כתיבות או 9.5M קריאות בחודש) כדי למנוע חיוב בכרטיס האשראי.
+          ${r2Blocked && r2.blockedReason ? `<div style="color:var(--danger-ink,#dc2626);margin-top:4px;font-weight:600;">${escapeHtml(r2.blockedReason)}</div>` : ""}
+        </div>
       </section>
 
       <section class="admin-section-card">

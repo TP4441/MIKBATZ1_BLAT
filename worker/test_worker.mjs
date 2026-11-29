@@ -430,6 +430,219 @@ async function run() {
     console.log("✓ Legacy import simulation OK");
   }
 
+  // 8b. Note images (R2 upload, magic bytes, size limit, image-only note, ownership, cleanup, guest merge)
+  {
+    const authHeader = { Authorization: `Bearer ${adminToken}` };
+    const imgUserA = `u_img_a_${Date.now()}`;
+    const imgSecretA = "sec_img_a_1234567890";
+    const imgUserB = `u_img_b_${Date.now()}`;
+    const imgSecretB = "sec_img_b_1234567890";
+    const qImgId = "2026_q_img_001";
+
+    // Minimal valid WebP (RIFF....WEBP + VP8L chunk)
+    const validWebp = new Uint8Array([
+      0x52, 0x49, 0x46, 0x46, 0x1a, 0x00, 0x00, 0x00,
+      0x57, 0x45, 0x42, 0x50, 0x56, 0x50, 0x38, 0x4c,
+      0x0e, 0x00, 0x00, 0x00, 0x2f, 0x00, 0x00, 0x00,
+      0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+      0x00, 0x00,
+    ]);
+
+    // 1. Reject invalid magic bytes (e.g. SVG/HTML)
+    const svgBytes = new TextEncoder().encode("<svg xmlns='http://www.w3.org/2000/svg'></svg>");
+    const badMagic = await fetch(`${BASE_URL}/api/note-images`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "image/webp",
+        "X-User-Id": imgUserA,
+        "X-Client-Secret": imgSecretA,
+        "X-Question-Id": qImgId,
+      },
+      body: svgBytes,
+    });
+    assert.equal(badMagic.status, 400, "Invalid magic bytes should be rejected with 400");
+
+    // 2. Reject oversized file (> 350 KB)
+    const hugeBytes = new Uint8Array(360 * 1024);
+    hugeBytes.set(validWebp, 0);
+    const tooBig = await fetch(`${BASE_URL}/api/note-images`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "image/webp",
+        "X-User-Id": imgUserA,
+        "X-Client-Secret": imgSecretA,
+        "X-Question-Id": qImgId,
+      },
+      body: hugeBytes,
+    });
+    assert.equal(tooBig.status, 413, "Oversized image should be rejected with 413");
+
+    // 3. Upload valid WebP #1 & #2 for User A
+    const uploadImg = async (uid, sec, qId, w = 800, h = 600) => {
+      const r = await fetch(`${BASE_URL}/api/note-images`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "image/webp",
+          "X-User-Id": uid,
+          "X-Client-Secret": sec,
+          "X-Question-Id": qId,
+          "X-Image-Width": String(w),
+          "X-Image-Height": String(h),
+        },
+        body: validWebp,
+      });
+      const d = await r.json();
+      assert.equal(r.status, 200, `Upload failed: ${JSON.stringify(d)}`);
+      assert.equal(d.ok, true);
+      assert.ok(d.image?.id);
+      return d.image;
+    };
+
+    const img1 = await uploadImg(imgUserA, imgSecretA, qImgId, 800, 600);
+    const img2 = await uploadImg(imgUserA, imgSecretA, qImgId, 640, 480);
+
+    // 4. GET /api/note-images/:id returns image with immutable cache header
+    const getImg1 = await fetch(`${BASE_URL}/api/note-images/${encodeURIComponent(img1.id)}`);
+    assert.equal(getImg1.status, 200);
+    assert.equal(getImg1.headers.get("content-type"), "image/webp");
+    assert.match(getImg1.headers.get("cache-control") || "", /immutable/);
+
+    // 5. User B cannot attach User A's image
+    const hijackRes = await req(`/api/notes/${encodeURIComponent(qImgId)}`, {
+      method: "PUT",
+      body: {
+        userId: imgUserB,
+        clientSecret: imgSecretB,
+        author: "משתמש ב",
+        emoji: "🧪",
+        text: "ניסיון שיוך",
+        images: [{ id: img1.id }],
+      },
+    });
+    assert.equal(hijackRes.status, 403, "Should block attaching another user's image");
+
+    // 6. Save image-only note (empty text) with img1 & img2
+    const saveImgOnly = await req(`/api/notes/${encodeURIComponent(qImgId)}`, {
+      method: "PUT",
+      body: {
+        userId: imgUserA,
+        clientSecret: imgSecretA,
+        author: "משתמש א",
+        emoji: "📷",
+        text: "",
+        images: [{ id: img1.id }, { id: img2.id }],
+      },
+    });
+    assert.equal(saveImgOnly.status, 200);
+    assert.equal(saveImgOnly.data.ok, true);
+    assert.equal(saveImgOnly.data.note.images.length, 2);
+
+    // 7. Bootstrap exposes images on the note & noteImagesBaseUrl & r2QuotaBlocked
+    const bootImg = await req("/api/bootstrap");
+    assert.equal(bootImg.status, 200);
+    assert.equal(typeof bootImg.data.noteImagesBaseUrl, "string");
+    assert.equal(bootImg.data.r2QuotaBlocked, false);
+    const savedNote = bootImg.data.notes?.[qImgId]?.[imgUserA];
+    assert.ok(savedNote, "Image-only note should appear in bootstrap");
+    assert.equal(savedNote.images.length, 2);
+
+    // 7b. Admin metrics exposes R2 quota tracking
+    const metricsRes = await req("/api/admin/metrics", { headers: authHeader });
+    assert.equal(metricsRes.status, 200);
+    const r2Metrics = metricsRes.data?.cloudflare?.r2;
+    assert.ok(r2Metrics, "Admin metrics should expose cloudflare.r2");
+    assert.equal(r2Metrics.blocked, false);
+    assert.ok(r2Metrics.classAOps >= 2, "Should count Class A uploads");
+    assert.ok(r2Metrics.storageBytes > 0, "Should track R2 storageBytes");
+
+    // 8. Edit note to remove img2 -> img2 must be deleted from R2 (GET returns 404)
+    const editRemove = await req(`/api/notes/${encodeURIComponent(qImgId)}`, {
+      method: "PUT",
+      body: {
+        userId: imgUserA,
+        clientSecret: imgSecretA,
+        author: "משתמש א",
+        emoji: "📷",
+        text: "עם תמונה אחת",
+        images: [{ id: img1.id }],
+      },
+    });
+    assert.equal(editRemove.status, 200);
+    assert.equal(editRemove.data.note.images.length, 1);
+
+    const getImg2After = await fetch(`${BASE_URL}/api/note-images/${encodeURIComponent(img2.id)}`);
+    assert.equal(getImg2After.status, 404, "Removed image should be deleted from R2 and return 404");
+
+    // 9. Admin delete note removes img1 from R2 as well
+    const adminDelImgNote = await req(`/api/admin/notes/${encodeURIComponent(qImgId)}/${encodeURIComponent(imgUserA)}`, {
+      method: "DELETE",
+      headers: authHeader,
+    });
+    assert.equal(adminDelImgNote.status, 200);
+    const getImg1After = await fetch(`${BASE_URL}/api/note-images/${encodeURIComponent(img1.id)}`);
+    assert.equal(getImg1After.status, 404, "Admin-deleted note image should be deleted from R2");
+
+    // 10. Guest merge transfers note images to target account
+    const guestId = `u_img_guest_${Date.now()}`;
+    const guestSec = "sec_img_guest_123456";
+    const targetId = `u_img_target_${Date.now()}`;
+    const targetSec = "sec_img_target_123456";
+    const qMergeId = "2026_q_img_merge";
+
+    await req("/api/identities/ping", {
+      method: "POST",
+      body: { userId: targetId, clientSecret: targetSec, name: `יעד_${Date.now()}`, emoji: "🎯", category: "בדיקה" },
+    });
+    const syncCode = "ABCD23456789";
+    const regCode = await req("/api/sync/register-code", {
+      method: "POST",
+      body: { userId: targetId, clientSecret: targetSec, syncCode },
+    });
+    assert.equal(regCode.status, 200);
+
+    const guestImg = await uploadImg(guestId, guestSec, qMergeId, 500, 400);
+    const guestSave = await req(`/api/notes/${encodeURIComponent(qMergeId)}`, {
+      method: "PUT",
+      body: {
+        userId: guestId,
+        clientSecret: guestSec,
+        author: "אורח",
+        emoji: "🐾",
+        text: "הערת אורח עם תמונה",
+        images: [{ id: guestImg.id }],
+      },
+    });
+    assert.equal(guestSave.status, 200);
+
+    const mergeRes = await req("/api/sync/link", {
+      method: "POST",
+      body: {
+        syncCode,
+        newClientSecret: "sec_img_device_b_123456",
+        mode: "merge",
+        guestUserId: guestId,
+        guestClientSecret: guestSec,
+      },
+    });
+    assert.equal(mergeRes.status, 200);
+
+    const bootAfterMerge = await req("/api/bootstrap");
+    const mergedNote = bootAfterMerge.data.notes?.[qMergeId]?.[targetId];
+    assert.ok(mergedNote, "Merged note should exist under targetId");
+    assert.equal(mergedNote.images.length, 1);
+    assert.equal(mergedNote.images[0].id, guestImg.id);
+
+    // Cleanup merged note
+    await req(`/api/notes/${encodeURIComponent(qMergeId)}`, {
+      method: "DELETE",
+      body: { userId: targetId, clientSecret: targetSec },
+    });
+    const getGuestImgAfterDel = await fetch(`${BASE_URL}/api/note-images/${encodeURIComponent(guestImg.id)}`);
+    assert.equal(getGuestImgAfterDel.status, 404, "Self-deleted note should delete image from R2");
+
+    console.log("✓ Note images R2 upload, validation, ownership, cleanup & guest merge OK");
+  }
+
   // 8. Cross-device sync, progress merge, guest release, rotate-code & revoke-other-devices
   {
     const authHeader = { Authorization: `Bearer ${adminToken}` };
