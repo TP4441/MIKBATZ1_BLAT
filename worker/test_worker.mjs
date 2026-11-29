@@ -2480,6 +2480,145 @@ async function run() {
     console.log("✓ Site-wide admin broadcast popup endpoints & poll delta OK");
   }
 
+  // 8j. Cache invalidation, progress no-op guard, and in-place leaderboard update
+  {
+    const authHeader = { Authorization: `Bearer ${adminToken}` };
+    const cacheUser = {
+      userId: "u_cache_test_" + Date.now(),
+      name: "בדיקת קאש " + (Date.now() % 10000),
+      emoji: "⚡",
+      category: "בדיקה",
+      clientSecret: "secret_cache_test_123456",
+    };
+
+    // Warm onlineUsersCache first, then register new user and verify immediate visibility
+    const onlineBefore = await req("/api/online");
+    assert.equal(onlineBefore.status, 200);
+    assert.equal(onlineBefore.data.onlineUsers.some((u) => u.userId === cacheUser.userId), false);
+
+    const pingReg = await req("/api/identities/ping", { method: "POST", body: cacheUser });
+    assert.equal(pingReg.status, 200);
+    assert.equal(
+      pingReg.data.onlineUsers.some((u) => u.userId === cacheUser.userId),
+      true,
+      "onlineUsersCache must invalidate immediately on new user registration"
+    );
+
+    // Warm leaderboardCache, then PUT /api/progress and verify in-place solvedCount update + no-op guard
+    const lbBefore = await req("/api/leaderboard");
+    assert.equal(lbBefore.status, 200);
+
+    const progPayload = {
+      attempts: {
+        "2026_q_cache_1": { selected: 1, isCorrect: true, ts: Date.now() },
+        "2026_q_cache_2": { selected: 0, isCorrect: false, ts: Date.now() },
+      },
+    };
+    const put1 = await req("/api/progress", {
+      method: "PUT",
+      body: { userId: cacheUser.userId, clientSecret: cacheUser.clientSecret, progress: progPayload },
+    });
+    assert.equal(put1.status, 200);
+    assert.equal(put1.data.unchanged, undefined);
+    const v1 = put1.data.version;
+
+    // Duplicate PUT /api/progress must return unchanged: true and keep same version
+    const putNoop = await req("/api/progress", {
+      method: "PUT",
+      body: { userId: cacheUser.userId, clientSecret: cacheUser.clientSecret, progress: progPayload },
+    });
+    assert.equal(putNoop.status, 200);
+    assert.equal(putNoop.data.unchanged, true);
+    assert.equal(putNoop.data.version, v1);
+
+    // Leaderboard must reflect solvedCount = 2 immediately via in-place update
+    const lbAfter1 = await req("/api/leaderboard");
+    assert.equal(lbAfter1.status, 200);
+    const lbEntry1 = lbAfter1.data.entries.find((e) => e.userId === cacheUser.userId);
+    assert.ok(lbEntry1, "User must appear in leaderboard after progress write");
+    assert.equal(lbEntry1.solvedCount, 2);
+
+    // Add a 3rd attempt and verify in-place update increments solvedCount to 3
+    const put2 = await req("/api/progress", {
+      method: "PUT",
+      body: {
+        userId: cacheUser.userId,
+        clientSecret: cacheUser.clientSecret,
+        progress: {
+          attempts: {
+            ...progPayload.attempts,
+            "2026_q_cache_3": { selected: 2, isCorrect: true, ts: Date.now() },
+          },
+        },
+      },
+    });
+    assert.equal(put2.status, 200);
+    assert.equal(put2.data.version, v1 + 1);
+    const lbAfter2 = await req("/api/leaderboard");
+    const lbEntry2 = lbAfter2.data.entries.find((e) => e.userId === cacheUser.userId);
+    assert.equal(lbEntry2?.solvedCount, 3, "In-place leaderboard update must reflect solvedCount=3");
+
+    // Warm syncMetaCache via /api/poll, then add a community note and verify immediate communityChanged
+    const pollWarm = await req("/api/poll?communityVersion=0&announcementId=");
+    assert.equal(pollWarm.status, 200);
+    const verBeforeNote = pollWarm.data.communityVersion;
+
+    const notePut = await req("/api/notes/2026_q_cache_1", {
+      method: "PUT",
+      body: {
+        userId: cacheUser.userId,
+        clientSecret: cacheUser.clientSecret,
+        author: cacheUser.name,
+        emoji: cacheUser.emoji,
+        category: cacheUser.category,
+        text: "הערת בדיקת קאש",
+      },
+    });
+    assert.equal(notePut.status, 200);
+
+    const pollAfterNote = await req(`/api/poll?communityVersion=${verBeforeNote}&announcementId=`);
+    assert.equal(pollAfterNote.status, 200);
+    assert.equal(pollAfterNote.data.communityChanged, true, "syncMetaCache must invalidate immediately on new note");
+    assert.ok(pollAfterNote.data.communityVersion > verBeforeNote);
+
+    // Block & unblock user -> blockedUsersCache and onlineUsersCache must invalidate immediately
+    const blockRes = await req(`/api/admin/users/${cacheUser.userId}/block`, {
+      method: "POST",
+      headers: authHeader,
+      body: { reason: "בדיקת קאש חסימה", purgeContent: true },
+    });
+    assert.equal(blockRes.status, 200);
+
+    const onlineAfterBlock = await req("/api/online");
+    assert.equal(
+      onlineAfterBlock.data.onlineUsers.some((u) => u.userId === cacheUser.userId),
+      false,
+      "onlineUsersCache must exclude blocked user immediately"
+    );
+    const blockedProgress = await req("/api/progress", {
+      headers: { "X-User-Id": cacheUser.userId, "X-Client-Secret": cacheUser.clientSecret },
+    });
+    assert.equal(blockedProgress.status, 403, "blockedUsersCache must enforce block immediately");
+
+    const unblockRes = await req(`/api/admin/users/${cacheUser.userId}/unblock`, {
+      method: "POST",
+      headers: authHeader,
+    });
+    assert.equal(unblockRes.status, 200);
+
+    const unblockedProgress = await req("/api/progress", {
+      headers: { "X-User-Id": cacheUser.userId, "X-Client-Secret": cacheUser.clientSecret },
+    });
+    assert.equal(unblockedProgress.status, 200, "blockedUsersCache must invalidate immediately on unblock");
+
+    // Clean up test user
+    await req(`/api/admin/users/${cacheUser.userId}`, {
+      method: "DELETE",
+      headers: authHeader,
+    });
+    console.log("✓ Cache invalidation, progress no-op guard, and in-place leaderboard update OK");
+  }
+
   // 9. Rate-limit lockout after 5 consecutive wrong password attempts
   {
     for (let i = 0; i < 4; i++) {

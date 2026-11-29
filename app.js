@@ -330,10 +330,10 @@
   let deviceId = loadOrInitDeviceId();
   let userIdentity = loadOrInitIdentity();
   let progress = loadProgress();
-  const CLOUD_POLL_INTERVAL_MS = 60000; // 1 minute while active
-  const CLOUD_IDLE_POLL_INTERVAL_MS = 120000; // 2 minutes passive read-only check while idle
+  const CLOUD_POLL_INTERVAL_MS = 90000; // 90 seconds while active (was 60s)
+  const CLOUD_IDLE_POLL_INTERVAL_MS = 300000; // 5 minutes passive read-only check while idle (was 2m)
   const USER_IDLE_TIMEOUT_MS = 180000;
-  const VISIBILITY_POLL_COOLDOWN_MS = 10000; // 10 seconds on tab return / focus
+  const VISIBILITY_POLL_COOLDOWN_MS = 30000; // 30 seconds on tab return / focus (was 10s)
   const CLOUD_PROGRESS_DEBOUNCE_MS = 30000; // 30 seconds debounce (was 8s)
   const CLOUD_PROGRESS_MAX_WAIT_MS = 120000; // Guarantee cloud flush within 2m during continuous activity
   const KEEPALIVE_SAFE_BODY_BYTES = 60 * 1024; // Safety cap below browser 64 KB fetch keepalive limit

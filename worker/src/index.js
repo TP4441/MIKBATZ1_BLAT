@@ -14,7 +14,15 @@ const ADMIN_SESSION_TOUCH_INTERVAL_MS = 60 * 1000; // Throttle admin session las
 const UNUSED_PHANTOM_MAX_SPAN_MS = 15 * 1000; // Short-lived empty visits (< 15s) eligible for manual cleanup
 const UNUSED_PHANTOM_GRACE_MS = ONLINE_WINDOW_MS; // Never clean up a visitor seen within active online window
 const UNUSED_STALE_INACTIVE_MS = 24 * 60 * 60 * 1000; // Empty profiles inactive >= 24h eligible for manual cleanup
-const LEADERBOARD_CACHE_TTL_MS = 45 * 1000; // 45 seconds in-memory leaderboard cache
+const LEADERBOARD_CACHE_TTL_MS = 60 * 1000; // 60s in-memory leaderboard cache (was 45s)
+const ONLINE_USERS_CACHE_TTL_MS = 20 * 1000; // 20s in-memory cache for online users list
+const SYNC_META_CACHE_TTL_MS = 10 * 1000; // 10s in-memory cache for sync_meta (community_version + announcement)
+const BOOTSTRAP_IDENTITY_CACHE_TTL_MS = 60 * 1000; // 60s in-memory cache for takenNames & customIdentities
+const BLOCKED_USERS_CACHE_TTL_MS = 60 * 1000; // 60s in-memory cache for blocked_users lookup
+const R2_QUOTA_CACHE_TTL_MS = 60 * 1000; // 60s in-memory cache for R2 quota status
+const R2_CLASS_B_FLUSH_INTERVAL_MS = 60 * 1000; // Flush batched R2 Class B ops every 60s
+const R2_CLASS_B_FLUSH_OPS = 50; // Or every 50 Class B ops
+const NOTE_IMAGE_META_CACHE_MAX = 500; // Max cached note_images metadata rows
 const VALID_USER_ROLES = new Set(["user", "supervisor"]);
 
 const WORKER_VERSION = "2026.11.29.1";
@@ -27,8 +35,8 @@ const GITHUB_REPO_OWNER = "TP4441";
 const GITHUB_REPO_NAME = "MIKBATZ1_BLAT";
 const DEFAULT_CF_ACCOUNT_ID = "e612e80b92d2545210e838c4825c5ca0";
 const DEFAULT_D1_DATABASE_ID = "60baa58e-1b62-4a62-9d03-999465bbc05a";
-const TELEMETRY_FLUSH_INTERVAL_MS = 60 * 1000;
-const TELEMETRY_FLUSH_REQUESTS = 25;
+const TELEMETRY_FLUSH_INTERVAL_MS = 180 * 1000; // 3 minutes (was 60s)
+const TELEMETRY_FLUSH_REQUESTS = 100; // 100 requests (was 25)
 const EXTERNAL_METRICS_CACHE_TTL_MS = 60 * 1000;
 
 const CLOUDFLARE_FREE_QUOTAS = {
@@ -77,6 +85,39 @@ let leaderboardCache = { entries: null, fetchedAt: 0 };
 let leaderboardInFlight = null;
 let leaderboardInvalidationEpoch = 0;
 
+let onlineUsersCache = { users: null, fetchedAt: 0 };
+let onlineUsersInFlight = null;
+let onlineUsersInvalidationEpoch = 0;
+
+let syncMetaCache = { data: null, fetchedAt: 0 };
+let syncMetaInFlight = null;
+let syncMetaInvalidationEpoch = 0;
+
+let takenNamesCache = { map: null, fetchedAt: 0 };
+let takenNamesInFlight = null;
+let takenNamesInvalidationEpoch = 0;
+
+let customIdentitiesCache = { list: null, fetchedAt: 0 };
+let customIdentitiesInFlight = null;
+let customIdentitiesInvalidationEpoch = 0;
+
+let blockedUsersCache = { map: null, fetchedAt: 0 };
+let blockedUsersInFlight = null;
+let blockedUsersInvalidationEpoch = 0;
+
+let r2QuotaCache = { data: null, fetchedAt: 0 };
+let r2QuotaInFlight = null;
+let r2QuotaInvalidationEpoch = 0;
+
+const noteImageMetaCache = new Map();
+
+let r2PendingClassBState = {
+  monthUtc: "",
+  count: 0,
+  lastFlushAt: 0,
+  flushing: null,
+};
+
 function invalidateCommunityCache() {
   communityInvalidationEpoch += 1;
   communityCache = { version: 0, data: null };
@@ -87,6 +128,61 @@ function invalidateLeaderboardCache() {
   leaderboardInvalidationEpoch += 1;
   leaderboardCache = { entries: null, fetchedAt: 0 };
   leaderboardInFlight = null;
+}
+
+function invalidateOnlineUsersCache() {
+  onlineUsersInvalidationEpoch += 1;
+  onlineUsersCache = { users: null, fetchedAt: 0 };
+  onlineUsersInFlight = null;
+}
+
+function invalidateSyncMetaCache() {
+  syncMetaInvalidationEpoch += 1;
+  syncMetaCache = { data: null, fetchedAt: 0 };
+  syncMetaInFlight = null;
+}
+
+function invalidateTakenNamesCache() {
+  takenNamesInvalidationEpoch += 1;
+  takenNamesCache = { map: null, fetchedAt: 0 };
+  takenNamesInFlight = null;
+}
+
+function invalidateCustomIdentitiesCache() {
+  customIdentitiesInvalidationEpoch += 1;
+  customIdentitiesCache = { list: null, fetchedAt: 0 };
+  customIdentitiesInFlight = null;
+}
+
+function invalidateBlockedUsersCache() {
+  blockedUsersInvalidationEpoch += 1;
+  blockedUsersCache = { map: null, fetchedAt: 0 };
+  blockedUsersInFlight = null;
+}
+
+function invalidateR2QuotaCache() {
+  r2QuotaInvalidationEpoch += 1;
+  r2QuotaCache = { data: null, fetchedAt: 0 };
+  r2QuotaInFlight = null;
+}
+
+function setCachedNoteImageMeta(imageId, meta) {
+  if (!imageId || !meta) return;
+  if (noteImageMetaCache.has(imageId)) {
+    noteImageMetaCache.delete(imageId);
+  } else if (noteImageMetaCache.size >= NOTE_IMAGE_META_CACHE_MAX) {
+    const oldestKey = noteImageMetaCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      noteImageMetaCache.delete(oldestKey);
+    }
+  }
+  noteImageMetaCache.set(imageId, meta);
+}
+
+function deleteCachedNoteImageMeta(imageIds) {
+  for (const id of imageIds || []) {
+    if (id) noteImageMetaCache.delete(id);
+  }
 }
 
 const CORS_HEADERS = {
@@ -405,6 +501,91 @@ async function getOnlineUsersList(db, now = Date.now()) {
     category: row.category || "",
     lastSeenAt: Number(row.last_seen_at) || 0,
   }));
+}
+
+async function getCachedCustomIdentitiesList(db, now = Date.now()) {
+  if (
+    customIdentitiesCache.list &&
+    now - customIdentitiesCache.fetchedAt < BOOTSTRAP_IDENTITY_CACHE_TTL_MS
+  ) {
+    return customIdentitiesCache.list;
+  }
+  if (customIdentitiesInFlight) {
+    return customIdentitiesInFlight;
+  }
+
+  const epochBefore = customIdentitiesInvalidationEpoch;
+  const fetchPromise = getCustomIdentitiesList(db).then((list) => {
+    if (epochBefore === customIdentitiesInvalidationEpoch) {
+      customIdentitiesCache = { list, fetchedAt: Date.now() };
+    }
+    return list;
+  });
+
+  customIdentitiesInFlight = fetchPromise;
+  fetchPromise.finally(() => {
+    if (customIdentitiesInFlight === fetchPromise) {
+      customIdentitiesInFlight = null;
+    }
+  });
+  return fetchPromise;
+}
+
+async function getCachedTakenNamesMap(db, now = Date.now()) {
+  if (
+    takenNamesCache.map &&
+    now - takenNamesCache.fetchedAt < BOOTSTRAP_IDENTITY_CACHE_TTL_MS
+  ) {
+    return takenNamesCache.map;
+  }
+  if (takenNamesInFlight) {
+    return takenNamesInFlight;
+  }
+
+  const epochBefore = takenNamesInvalidationEpoch;
+  const fetchPromise = getTakenNamesMap(db).then((map) => {
+    if (epochBefore === takenNamesInvalidationEpoch) {
+      takenNamesCache = { map, fetchedAt: Date.now() };
+    }
+    return map;
+  });
+
+  takenNamesInFlight = fetchPromise;
+  fetchPromise.finally(() => {
+    if (takenNamesInFlight === fetchPromise) {
+      takenNamesInFlight = null;
+    }
+  });
+  return fetchPromise;
+}
+
+async function getCachedOnlineUsersList(db, now = Date.now()) {
+  const cutoff = now - ONLINE_WINDOW_MS;
+  if (
+    onlineUsersCache.users &&
+    now - onlineUsersCache.fetchedAt < ONLINE_USERS_CACHE_TTL_MS
+  ) {
+    return onlineUsersCache.users.filter((u) => u.lastSeenAt >= cutoff);
+  }
+  if (onlineUsersInFlight) {
+    return onlineUsersInFlight;
+  }
+
+  const epochBefore = onlineUsersInvalidationEpoch;
+  const fetchPromise = getOnlineUsersList(db, now).then((users) => {
+    if (epochBefore === onlineUsersInvalidationEpoch) {
+      onlineUsersCache = { users, fetchedAt: Date.now() };
+    }
+    return users;
+  });
+
+  onlineUsersInFlight = fetchPromise;
+  fetchPromise.finally(() => {
+    if (onlineUsersInFlight === fetchPromise) {
+      onlineUsersInFlight = null;
+    }
+  });
+  return fetchPromise;
 }
 
 function normalizeSyncCode(raw) {
@@ -989,6 +1170,51 @@ async function verifyAgainstExistingIdentity(db, existing, userId, secretHash, t
   return { ok: false, status: 403, error: "Forbidden: clientSecret mismatch" };
 }
 
+async function getCachedBlockedUsersMap(db, now = Date.now()) {
+  if (
+    blockedUsersCache.map &&
+    now - blockedUsersCache.fetchedAt < BLOCKED_USERS_CACHE_TTL_MS
+  ) {
+    return blockedUsersCache.map;
+  }
+  if (blockedUsersInFlight) {
+    return blockedUsersInFlight;
+  }
+
+  const epochBefore = blockedUsersInvalidationEpoch;
+  const fetchPromise = (async () => {
+    const map = new Map();
+    try {
+      const { results } = await db
+        .prepare("SELECT user_id, reason, blocked_at FROM blocked_users")
+        .all();
+      for (const row of results || []) {
+        if (row.user_id) {
+          map.set(row.user_id, {
+            blocked: true,
+            blockedAt: Number(row.blocked_at) || 0,
+            reason: String(row.reason || "").trim(),
+          });
+        }
+      }
+    } catch {
+      // Table might not exist yet before migration
+    }
+    if (epochBefore === blockedUsersInvalidationEpoch) {
+      blockedUsersCache = { map, fetchedAt: Date.now() };
+    }
+    return map;
+  })();
+
+  blockedUsersInFlight = fetchPromise;
+  fetchPromise.finally(() => {
+    if (blockedUsersInFlight === fetchPromise) {
+      blockedUsersInFlight = null;
+    }
+  });
+  return fetchPromise;
+}
+
 async function getBlockedStatus(db, userId, existingIdentity = null) {
   if (existingIdentity && Number(existingIdentity.blocked) === 1) {
     return {
@@ -998,20 +1224,10 @@ async function getBlockedStatus(db, userId, existingIdentity = null) {
     };
   }
   if (!userId) return { blocked: false, blockedAt: 0, reason: "" };
-  try {
-    const row = await db
-      .prepare("SELECT reason, blocked_at FROM blocked_users WHERE user_id = ?")
-      .bind(userId)
-      .first();
-    if (row) {
-      return {
-        blocked: true,
-        blockedAt: Number(row.blocked_at) || 0,
-        reason: String(row.reason || "").trim(),
-      };
-    }
-  } catch {
-    // Table might not exist yet before migration
+  const blockedMap = await getCachedBlockedUsersMap(db);
+  const entry = blockedMap.get(userId);
+  if (entry) {
+    return entry;
   }
   return { blocked: false, blockedAt: 0, reason: "" };
 }
@@ -1111,6 +1327,8 @@ async function verifyOrBindClientSecret(db, userId, clientSecret, identityInfo =
       )
       .bind(userId, name, emoji, category, secretHash, now, now)
       .run();
+    invalidateOnlineUsersCache();
+    invalidateTakenNamesCache();
     const created = await db
       .prepare(
         `SELECT user_id, name, emoji, category, client_secret_hash, sync_code_hash, last_seen_at,
@@ -1178,6 +1396,59 @@ async function getSyncMetaState(db, now = Date.now()) {
   }
 }
 
+async function getCachedSyncMetaState(db, now = Date.now()) {
+  if (
+    syncMetaCache.data &&
+    now - syncMetaCache.fetchedAt < SYNC_META_CACHE_TTL_MS
+  ) {
+    const rawAnnouncement = syncMetaCache.data.rawAnnouncement || null;
+    const activeAnnouncement =
+      rawAnnouncement && (!rawAnnouncement.expiresAt || rawAnnouncement.expiresAt > now)
+        ? rawAnnouncement
+        : null;
+    return {
+      communityVersion: syncMetaCache.data.communityVersion,
+      announcement: activeAnnouncement,
+      rawAnnouncement,
+    };
+  }
+  if (syncMetaInFlight) {
+    const res = await syncMetaInFlight;
+    const rawAnnouncement = res.rawAnnouncement || null;
+    const activeAnnouncement =
+      rawAnnouncement && (!rawAnnouncement.expiresAt || rawAnnouncement.expiresAt > now)
+        ? rawAnnouncement
+        : null;
+    return {
+      communityVersion: res.communityVersion,
+      announcement: activeAnnouncement,
+      rawAnnouncement,
+    };
+  }
+
+  const epochBefore = syncMetaInvalidationEpoch;
+  const fetchPromise = getSyncMetaState(db, now).then((data) => {
+    if (epochBefore === syncMetaInvalidationEpoch) {
+      syncMetaCache = {
+        data: {
+          communityVersion: data.communityVersion,
+          rawAnnouncement: data.rawAnnouncement,
+        },
+        fetchedAt: Date.now(),
+      };
+    }
+    return data;
+  });
+
+  syncMetaInFlight = fetchPromise;
+  fetchPromise.finally(() => {
+    if (syncMetaInFlight === fetchPromise) {
+      syncMetaInFlight = null;
+    }
+  });
+  return fetchPromise;
+}
+
 async function getCommunityVersion(db) {
   const meta = await getSyncMetaState(db);
   return meta.communityVersion;
@@ -1195,6 +1466,7 @@ async function bumpCommunityVersion(db, now = Date.now()) {
     .bind(now)
     .run();
   invalidateCommunityCache();
+  invalidateSyncMetaCache();
 }
 
 async function syncDeletionToUserProgress(db, userId, qId, kind, now = Date.now()) {
@@ -1285,17 +1557,14 @@ function getUtcMonthKey(now = Date.now()) {
   return new Date(now).toISOString().slice(0, 7);
 }
 
-async function getR2QuotaStatus(db, now = Date.now(), additionalBytes = 0) {
-  const monthUtc = getUtcMonthKey(now);
-  const [storageRow, usageRow] = await Promise.all([
-    db.prepare("SELECT COALESCE(SUM(size_bytes), 0) AS totalBytes, COUNT(*) AS cnt FROM note_images").first().catch(() => null),
-    db.prepare("SELECT class_a_ops, class_b_ops FROM r2_monthly_usage WHERE month_utc = ?").bind(monthUtc).first().catch(() => null),
-  ]);
-
-  const storageBytes = Number(storageRow?.totalBytes) || 0;
-  const imagesCount = Number(storageRow?.cnt) || 0;
-  const classAOps = Number(usageRow?.class_a_ops) || 0;
-  const classBOps = Number(usageRow?.class_b_ops) || 0;
+function buildR2QuotaStatus(base, additionalBytes = 0) {
+  const storageBytes = Number(base?.storageBytes) || 0;
+  const imagesCount = Number(base?.imagesCount) || 0;
+  const classAOps = Number(base?.classAOps) || 0;
+  const pendingClassB = base?.monthUtc && r2PendingClassBState.monthUtc === base.monthUtc
+    ? r2PendingClassBState.count
+    : 0;
+  const classBOps = (Number(base?.classBOps) || 0) + pendingClassB;
 
   let blockedReason = "";
   let quotaType = "";
@@ -1311,7 +1580,7 @@ async function getR2QuotaStatus(db, now = Date.now(), additionalBytes = 0) {
   }
 
   return {
-    monthUtc,
+    monthUtc: base.monthUtc,
     imagesCount,
     storageBytes,
     storageLimit: CLOUDFLARE_FREE_QUOTAS.r2StorageBytes,
@@ -1328,9 +1597,139 @@ async function getR2QuotaStatus(db, now = Date.now(), additionalBytes = 0) {
   };
 }
 
-async function incrementR2MonthlyOps(db, { classA = 0, classB = 0 } = {}, now = Date.now()) {
-  if (!classA && !classB) return;
+async function fetchR2QuotaBase(db, now = Date.now()) {
   const monthUtc = getUtcMonthKey(now);
+  const [storageRow, usageRow] = await Promise.all([
+    db.prepare("SELECT COALESCE(SUM(size_bytes), 0) AS totalBytes, COUNT(*) AS cnt FROM note_images").first().catch(() => null),
+    db.prepare("SELECT class_a_ops, class_b_ops FROM r2_monthly_usage WHERE month_utc = ?").bind(monthUtc).first().catch(() => null),
+  ]);
+  return {
+    monthUtc,
+    storageBytes: Number(storageRow?.totalBytes) || 0,
+    imagesCount: Number(storageRow?.cnt) || 0,
+    classAOps: Number(usageRow?.class_a_ops) || 0,
+    classBOps: Number(usageRow?.class_b_ops) || 0,
+  };
+}
+
+async function getR2QuotaStatus(db, now = Date.now(), additionalBytes = 0) {
+  const base = await fetchR2QuotaBase(db, now);
+  return buildR2QuotaStatus(base, additionalBytes);
+}
+
+async function getCachedR2QuotaStatus(db, now = Date.now(), additionalBytes = 0) {
+  const monthUtc = getUtcMonthKey(now);
+  if (
+    r2QuotaCache.data &&
+    r2QuotaCache.data.monthUtc === monthUtc &&
+    now - r2QuotaCache.fetchedAt < R2_QUOTA_CACHE_TTL_MS
+  ) {
+    return buildR2QuotaStatus(r2QuotaCache.data, additionalBytes);
+  }
+  if (r2QuotaInFlight) {
+    const base = await r2QuotaInFlight;
+    return buildR2QuotaStatus(base, additionalBytes);
+  }
+
+  const epochBefore = r2QuotaInvalidationEpoch;
+  const fetchPromise = fetchR2QuotaBase(db, now).then((base) => {
+    if (epochBefore === r2QuotaInvalidationEpoch) {
+      r2QuotaCache = { data: base, fetchedAt: Date.now() };
+    }
+    return base;
+  });
+
+  r2QuotaInFlight = fetchPromise;
+  fetchPromise.finally(() => {
+    if (r2QuotaInFlight === fetchPromise) {
+      r2QuotaInFlight = null;
+    }
+  });
+  const base = await fetchPromise;
+  return buildR2QuotaStatus(base, additionalBytes);
+}
+
+async function flushR2PendingClassB(db, force = false, now = Date.now()) {
+  if (!db || r2PendingClassBState.count <= 0) return;
+  if (
+    !force &&
+    r2PendingClassBState.count < R2_CLASS_B_FLUSH_OPS &&
+    now - r2PendingClassBState.lastFlushAt < R2_CLASS_B_FLUSH_INTERVAL_MS
+  ) {
+    return;
+  }
+  if (r2PendingClassBState.flushing) {
+    if (force) await r2PendingClassBState.flushing.catch(() => {});
+    return;
+  }
+
+  const monthUtc = r2PendingClassBState.monthUtc || getUtcMonthKey(now);
+  const deltaB = r2PendingClassBState.count;
+  r2PendingClassBState.count = 0;
+  r2PendingClassBState.lastFlushAt = now;
+
+  const doFlush = (async () => {
+    await db
+      .prepare(
+        `INSERT INTO r2_monthly_usage (month_utc, class_a_ops, class_b_ops, updated_at)
+         VALUES (?, 0, ?, ?)
+         ON CONFLICT(month_utc) DO UPDATE SET
+           class_b_ops = r2_monthly_usage.class_b_ops + excluded.class_b_ops,
+           updated_at = excluded.updated_at`
+      )
+      .bind(monthUtc, deltaB, now)
+      .run()
+      .catch(() => {
+        r2PendingClassBState.count += deltaB;
+      });
+  })();
+
+  r2PendingClassBState.flushing = doFlush;
+  try {
+    await doFlush;
+  } finally {
+    if (r2PendingClassBState.flushing === doFlush) {
+      r2PendingClassBState.flushing = null;
+    }
+  }
+}
+
+async function queueR2ClassBOp(db, ctx, now = Date.now()) {
+  const monthUtc = getUtcMonthKey(now);
+  if (r2PendingClassBState.monthUtc && r2PendingClassBState.monthUtc !== monthUtc && r2PendingClassBState.count > 0) {
+    await flushR2PendingClassB(db, true, now);
+  }
+  if (!r2PendingClassBState.monthUtc) {
+    r2PendingClassBState.monthUtc = monthUtc;
+    r2PendingClassBState.lastFlushAt = now;
+  } else if (r2PendingClassBState.monthUtc !== monthUtc) {
+    r2PendingClassBState.monthUtc = monthUtc;
+    r2PendingClassBState.lastFlushAt = now;
+  }
+  r2PendingClassBState.count += 1;
+  const shouldFlush =
+    r2PendingClassBState.count >= R2_CLASS_B_FLUSH_OPS ||
+    now - r2PendingClassBState.lastFlushAt >= R2_CLASS_B_FLUSH_INTERVAL_MS;
+  if (shouldFlush) {
+    const p = flushR2PendingClassB(db, false, now);
+    if (ctx && typeof ctx.waitUntil === "function") {
+      ctx.waitUntil(p);
+    } else {
+      await p;
+    }
+  }
+}
+
+async function incrementR2MonthlyOps(db, { classA = 0, classB = 0 } = {}, now = Date.now()) {
+  const monthUtc = getUtcMonthKey(now);
+  let extraB = 0;
+  if (r2PendingClassBState.monthUtc === monthUtc && r2PendingClassBState.count > 0) {
+    extraB = r2PendingClassBState.count;
+    r2PendingClassBState.count = 0;
+    r2PendingClassBState.lastFlushAt = now;
+  }
+  const totalB = classB + extraB;
+  if (!classA && !totalB) return;
   await db
     .prepare(
       `INSERT INTO r2_monthly_usage (month_utc, class_a_ops, class_b_ops, updated_at)
@@ -1340,9 +1739,10 @@ async function incrementR2MonthlyOps(db, { classA = 0, classB = 0 } = {}, now = 
          class_b_ops = r2_monthly_usage.class_b_ops + excluded.class_b_ops,
          updated_at = excluded.updated_at`
     )
-    .bind(monthUtc, classA, classB, now)
+    .bind(monthUtc, classA, totalB, now)
     .run()
     .catch(() => {});
+  invalidateR2QuotaCache();
 }
 
 function detectImageMagic(bytes) {
@@ -1406,6 +1806,8 @@ async function deleteNoteImagesByIds(env, imageIds, requestUrl = "") {
   const r2Keys = (rowsRes.results || []).map((r) => r.r2_key);
   await deleteR2KeysSafe(env, r2Keys);
   await env.DB.prepare(`DELETE FROM note_images WHERE image_id IN (${placeholders})`).bind(...cleanIds).run().catch(() => {});
+  deleteCachedNoteImageMeta(cleanIds);
+  invalidateR2QuotaCache();
   if (requestUrl) {
     await purgeNoteImageCache(requestUrl, cleanIds);
   }
@@ -1421,11 +1823,14 @@ async function cleanupOrphanNoteImages(env, now = Date.now()) {
     const rows = stale?.results || [];
     if (rows.length === 0) return;
     await deleteR2KeysSafe(env, rows.map((r) => r.r2_key));
+    const staleIds = rows.map((r) => r.image_id);
     const placeholders = rows.map(() => "?").join(",");
     await env.DB
       .prepare(`DELETE FROM note_images WHERE image_id IN (${placeholders})`)
-      .bind(...rows.map((r) => r.image_id))
+      .bind(...staleIds)
       .run();
+    deleteCachedNoteImageMeta(staleIds);
+    invalidateR2QuotaCache();
   } catch {
     // Best-effort background cleanup
   }
@@ -1547,11 +1952,11 @@ async function getCachedCommunityData(db, version) {
 async function handleBootstrap(env) {
   const now = Date.now();
   const [syncMeta, takenNames, onlineUsers, customIdentities, r2Status] = await Promise.all([
-    getSyncMetaState(env.DB, now),
-    getTakenNamesMap(env.DB),
-    getOnlineUsersList(env.DB, now),
-    getCustomIdentitiesList(env.DB),
-    getR2QuotaStatus(env.DB, now),
+    getCachedSyncMetaState(env.DB, now),
+    getCachedTakenNamesMap(env.DB, now),
+    getCachedOnlineUsersList(env.DB, now),
+    getCachedCustomIdentitiesList(env.DB, now),
+    getCachedR2QuotaStatus(env.DB, now),
   ]);
   const communityVersion = syncMeta.communityVersion;
   const communityData = await getCachedCommunityData(env.DB, communityVersion);
@@ -1586,7 +1991,7 @@ async function handlePoll(request, env) {
 
   const now = Date.now();
   const [syncMeta, auth, adminAuth] = await Promise.all([
-    getSyncMetaState(env.DB, now),
+    getCachedSyncMetaState(env.DB, now),
     hasAuthHeaders ? verifyExistingClientSecret(env.DB, userId, clientSecret, { touchPresence }) : Promise.resolve(null),
     hasAdminAuthHeader ? verifyAdminToken(request, env, { touchPresence }) : Promise.resolve(null),
   ]);
@@ -1598,7 +2003,7 @@ async function handlePoll(request, env) {
   const announcementChanged = !hasAnnouncementIdParam || activeAnnId !== clientAnnouncementId;
 
   const [onlineUsers, communityData, progressRow] = await Promise.all([
-    getOnlineUsersList(env.DB, now),
+    getCachedOnlineUsersList(env.DB, now),
     communityChanged ? getCachedCommunityData(env.DB, serverCommunityVersion) : Promise.resolve(null),
     auth && auth.ok
       ? env.DB
@@ -1700,13 +2105,36 @@ async function handlePoll(request, env) {
 
 async function handleOnlineUsers(env) {
   const now = Date.now();
-  const onlineUsers = await getOnlineUsersList(env.DB, now);
+  const onlineUsers = await getCachedOnlineUsersList(env.DB, now);
   return jsonResponse({
     ok: true,
     onlineUsers,
     windowMs: ONLINE_WINDOW_MS,
     serverTime: now,
   });
+}
+
+function updateLeaderboardCacheForUser(userId, identity, solvedCount, now = Date.now()) {
+  if (!leaderboardCache.entries || !userId) return;
+  const idx = leaderboardCache.entries.findIndex((e) => e.userId === userId);
+  if (idx >= 0) {
+    const entry = leaderboardCache.entries[idx];
+    entry.solvedCount = solvedCount;
+    entry.lastSeenAt = Math.max(Number(entry.lastSeenAt) || 0, now);
+    if (solvedCount <= 0 && (Number(entry.notesCount) || 0) <= 0) {
+      leaderboardCache.entries.splice(idx, 1);
+    }
+  } else if (solvedCount > 0 && identity && identity.name && Number(identity.blocked) !== 1) {
+    leaderboardCache.entries.push({
+      userId,
+      name: identity.name,
+      emoji: String(identity.emoji || "👤").trim(),
+      category: String(identity.category || "").trim(),
+      solvedCount,
+      notesCount: 0,
+      lastSeenAt: now,
+    });
+  }
 }
 
 async function fetchLeaderboardBaseEntries(db) {
@@ -1927,6 +2355,8 @@ async function handleIdentityPing(request, env) {
       }
       if (profileChanged) {
         invalidateLeaderboardCache();
+        invalidateOnlineUsersCache();
+        invalidateTakenNamesCache();
       }
     } else {
       await env.DB
@@ -1937,10 +2367,12 @@ async function handleIdentityPing(request, env) {
         .bind(userId, name, emoji, category, secretHash, now, now)
         .run();
       invalidateLeaderboardCache();
+      invalidateOnlineUsersCache();
+      invalidateTakenNamesCache();
     }
   }
 
-  const onlineUsers = await getOnlineUsersList(env.DB, now);
+  const onlineUsers = await getCachedOnlineUsersList(env.DB, now);
   return jsonResponse({
     ok: true,
     conflict: false,
@@ -1999,7 +2431,7 @@ async function handleUploadNoteImage(request, env, ctx) {
   }
 
   const now = Date.now();
-  const r2Quota = await getR2QuotaStatus(env.DB, now, bytes.byteLength);
+  const r2Quota = await getCachedR2QuotaStatus(env.DB, now, bytes.byteLength);
   if (r2Quota.blocked) {
     return errorResponse(r2Quota.blockedReason, 429, {
       quotaExceeded: true,
@@ -2035,6 +2467,7 @@ async function handleUploadNoteImage(request, env, ctx) {
     .bind(imageId, r2Key, userId, qId, detected.mime, bytes.byteLength, width, height, now)
     .run();
 
+  setCachedNoteImageMeta(imageId, { r2Key, mime: detected.mime });
   await incrementR2MonthlyOps(env.DB, { classA: 1 }, now);
 
   if (ctx && typeof ctx.waitUntil === "function") {
@@ -2075,33 +2508,34 @@ async function handleGetNoteImage(request, env, ctx, imageId) {
     }
   }
 
-  const metaRow = await env.DB
-    .prepare("SELECT r2_key, mime FROM note_images WHERE image_id = ?")
-    .bind(imageId)
-    .first();
-  if (!metaRow) {
-    return errorResponse("Image not found", 404);
+  let meta = noteImageMetaCache.get(imageId) || null;
+  if (!meta) {
+    const metaRow = await env.DB
+      .prepare("SELECT r2_key, mime FROM note_images WHERE image_id = ?")
+      .bind(imageId)
+      .first();
+    if (!metaRow) {
+      return errorResponse("Image not found", 404);
+    }
+    meta = { r2Key: metaRow.r2_key, mime: metaRow.mime };
+    setCachedNoteImageMeta(imageId, meta);
   }
 
   const now = Date.now();
-  const r2Quota = await getR2QuotaStatus(env.DB, now);
+  const r2Quota = await getCachedR2QuotaStatus(env.DB, now);
   if (r2Quota.quotaType === "classB") {
     return errorResponse(r2Quota.blockedReason, 429, { quotaExceeded: true, quotaType: "classB" });
   }
 
-  const obj = await env.NOTE_IMAGES.get(metaRow.r2_key);
+  const obj = await env.NOTE_IMAGES.get(meta.r2Key);
   if (!obj) {
     return errorResponse("Image not found in storage", 404);
   }
 
-  if (ctx && typeof ctx.waitUntil === "function") {
-    ctx.waitUntil(incrementR2MonthlyOps(env.DB, { classB: 1 }, now));
-  } else {
-    await incrementR2MonthlyOps(env.DB, { classB: 1 }, now);
-  }
+  await queueR2ClassBOp(env.DB, ctx, now);
 
   const headers = new Headers({
-    "Content-Type": metaRow.mime || obj.httpMetadata?.contentType || "image/webp",
+    "Content-Type": meta.mime || obj.httpMetadata?.contentType || "image/webp",
     "Cache-Control": "public, max-age=31536000, immutable",
     "X-Content-Type-Options": "nosniff",
     ...CORS_HEADERS,
@@ -2736,7 +3170,7 @@ async function handlePutProgress(request, env) {
   }
 
   const existingRow = await env.DB
-    .prepare("SELECT progress_json, version FROM user_progress WHERE user_id = ?")
+    .prepare("SELECT progress_json, version, updated_at FROM user_progress WHERE user_id = ?")
     .bind(userId)
     .first();
 
@@ -2756,6 +3190,16 @@ async function handlePutProgress(request, env) {
     return errorResponse("Progress payload too large", 413);
   }
 
+  if (existingRow && serialized === existingRow.progress_json) {
+    return jsonResponse({
+      ok: true,
+      progress: merged,
+      updatedAt: Number(existingRow.updated_at) || Date.now(),
+      version: Number(existingRow.version) || 1,
+      unchanged: true,
+    });
+  }
+
   const now = Date.now();
   const nextVersion = (Number(existingRow?.version) || 0) + 1;
   await env.DB
@@ -2769,7 +3213,10 @@ async function handlePutProgress(request, env) {
     )
     .bind(userId, serialized, now, nextVersion)
     .run();
-  invalidateLeaderboardCache();
+  const solvedCount = merged?.attempts && typeof merged.attempts === "object"
+    ? Object.keys(merged.attempts).length
+    : 0;
+  updateLeaderboardCacheForUser(userId, auth.identity, solvedCount, now);
 
   return jsonResponse({
     ok: true,
@@ -3229,6 +3676,8 @@ async function handleSyncLink(request, env) {
           env.DB.prepare("DELETE FROM user_device_secrets WHERE user_id = ?").bind(guestUserId),
         ]);
         invalidateLeaderboardCache();
+        invalidateOnlineUsersCache();
+        invalidateTakenNamesCache();
         guestReleased = true;
       }
     }
@@ -3701,6 +4150,8 @@ async function handleAdminRenameUser(request, env, userId) {
   }
 
   invalidateLeaderboardCache();
+  invalidateOnlineUsersCache();
+  invalidateTakenNamesCache();
 
   return jsonResponse({
     ok: true,
@@ -3761,6 +4212,8 @@ async function handleAdminBlockUser(request, env, userId) {
     if (userImgRows.length > 0) {
       await deleteR2KeysSafe(env, userImgRows.map((r) => r.r2_key));
       await purgeNoteImageCache(request.url, userImgRows.map((r) => r.image_id));
+      deleteCachedNoteImageMeta(userImgRows.map((r) => r.image_id));
+      invalidateR2QuotaCache();
     }
     stmts.push(
       env.DB.prepare("DELETE FROM note_images WHERE user_id = ?").bind(userId),
@@ -3780,6 +4233,9 @@ async function handleAdminBlockUser(request, env, userId) {
     }
   }
   invalidateLeaderboardCache();
+  invalidateBlockedUsersCache();
+  invalidateOnlineUsersCache();
+  invalidateTakenNamesCache();
 
   return jsonResponse({
     ok: true,
@@ -3799,6 +4255,9 @@ async function handleAdminUnblockUser(env, userId) {
     env.DB.prepare("DELETE FROM blocked_users WHERE user_id = ?").bind(userId),
   ]);
   invalidateLeaderboardCache();
+  invalidateBlockedUsersCache();
+  invalidateOnlineUsersCache();
+  invalidateTakenNamesCache();
   return jsonResponse({ ok: true, userId, blocked: false });
 }
 
@@ -3833,6 +4292,7 @@ async function handleAdminAddPoolName(request, env) {
     .prepare("INSERT INTO custom_identities (name, emoji, category, created_at) VALUES (?, ?, ?, ?)")
     .bind(name, emoji, category, now)
     .run();
+  invalidateCustomIdentitiesCache();
 
   return jsonResponse({
     ok: true,
@@ -3842,6 +4302,9 @@ async function handleAdminAddPoolName(request, env) {
 
 async function handleAdminDeletePoolName(env, name) {
   const delRes = await env.DB.prepare("DELETE FROM custom_identities WHERE name = ?").bind(name).run();
+  if ((delRes?.meta?.changes ?? 0) > 0) {
+    invalidateCustomIdentitiesCache();
+  }
   return jsonResponse({ ok: true, name, deleted: (delRes?.meta?.changes ?? 0) > 0 });
 }
 
@@ -3918,6 +4381,8 @@ async function handleAdminCleanupUnusedUsers(request, env) {
     releasedCount = delRes?.meta?.changes ?? 0;
     if (releasedCount > 0) {
       invalidateLeaderboardCache();
+      invalidateOnlineUsersCache();
+      invalidateTakenNamesCache();
     }
   }
 
@@ -4265,6 +4730,10 @@ async function handleAdminImportLegacy(request, env) {
     invalidateLeaderboardCache();
   } else if (seenUsers.size > 0) {
     invalidateLeaderboardCache();
+  }
+  if (seenUsers.size > 0) {
+    invalidateOnlineUsersCache();
+    invalidateTakenNamesCache();
   }
 
   return jsonResponse({
@@ -4721,7 +5190,10 @@ async function handleAdminMetrics(request, env, rawDb) {
   const url = new URL(request.url);
   const forceRefresh = url.searchParams.get("refresh") === "1";
 
-  await flushTelemetry(rawDb, true);
+  await Promise.all([
+    flushTelemetry(rawDb, true),
+    flushR2PendingClassB(rawDb, true),
+  ]);
 
   const todayUtc = getUtcDayKey();
   const [dailyRes, storageStats, r2Status, github, cloudflareOfficial] = await Promise.all([
@@ -4971,12 +5443,14 @@ async function handleAdminSetAnnouncement(request, env, auth) {
     )
     .bind(JSON.stringify(announcement))
     .run();
+  invalidateSyncMetaCache();
 
   return jsonResponse({ ok: true, serverTime: now, announcement });
 }
 
 async function handleAdminClearAnnouncement(env) {
   await env.DB.prepare("UPDATE sync_meta SET announcement_json = '' WHERE id = 1").run();
+  invalidateSyncMetaCache();
   return jsonResponse({ ok: true, cleared: true, serverTime: Date.now() });
 }
 
@@ -5334,6 +5808,9 @@ export default {
               trackedEnv.DB.prepare("UPDATE admin_sessions SET revoked_at = ? WHERE user_id = ? AND revoked_at = 0").bind(now, userId),
             ]);
             invalidateLeaderboardCache();
+            invalidateBlockedUsersCache();
+            invalidateOnlineUsersCache();
+            invalidateTakenNamesCache();
             return finalize(jsonResponse({ ok: true, releasedUserId: userId }));
           }
         }
