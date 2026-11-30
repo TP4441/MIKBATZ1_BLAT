@@ -7407,3 +7407,58 @@ mark.wisdom-search-hit {
     box-shadow: none;
   }
 }
+
+
+/* ============================================================
+   Continuous ("ברצף") Question View (Exam Simulation & Practice)
+   ============================================================ */
+
+.continuous-questions-list {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.sim-continuous-card,
+.practice-continuous-card {
+  scroll-margin-top: 84px;
+}
+
+.sim-continuous-card.is-answered {
+  border-inline-start: 4px solid var(--primary-ink);
+}
+
+.practice-continuous-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-top: 10px;
+  margin-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.continuous-footer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 14px 18px;
+  font-weight: 700;
+}
+
+.continuous-footer-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+#btnToggleSimContinuous.active,
+#btnTogglePracticeContinuous.active {
+  background: var(--primary);
+  color: var(--primary-on-solid);
+  border-color: var(--primary);
+}

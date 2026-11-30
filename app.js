@@ -5,6 +5,9 @@
   const THEME_KEY = "med_exam_theme_v1";
   const TOPBAR_HIDDEN_KEY = "med_exam_topbar_hidden_v1";
   const SIM_HIDE_TIMER_KEY = "med_exam_sim_hide_timer_v1";
+  const SIM_CONTINUOUS_VIEW_KEY = "med_exam_sim_continuous_v1";
+  const PRACTICE_CONTINUOUS_VIEW_KEY = "med_exam_practice_continuous_v1";
+  const PRACTICE_CONTINUOUS_PAGE_SIZE = 20;
   const IDENTITY_KEY = "med_exam_user_identity_v1";
   const DEVICE_ID_KEY = "med_exam_device_id_v1";
   const ONBOARDING_SEEN_KEY = "med_exam_onboarding_v1_seen";
@@ -5337,13 +5340,243 @@
     return btn;
   }
 
+  let practiceContinuousView = loadPracticeContinuousPref();
+  let practiceContinuousLimit = PRACTICE_CONTINUOUS_PAGE_SIZE;
+
+  function isPracticeContinuousActive() {
+    return practiceContinuousView && (currentMode === "practice" || currentMode === "drill");
+  }
+
+  function updatePracticeContinuousBtnUI() {
+    const btn = el("btnTogglePracticeContinuous");
+    if (!btn) return;
+    const allowed = currentMode === "practice" || currentMode === "drill";
+    btn.classList.toggle("hidden", !allowed);
+    btn.classList.toggle("active", practiceContinuousView && allowed);
+    btn.setAttribute("aria-pressed", practiceContinuousView && allowed ? "true" : "false");
+    const labelEl = btn.querySelector(".btn-label-desktop");
+    if (labelEl) {
+      labelEl.textContent = practiceContinuousView ? "שאלה אחת" : "ברצף";
+    }
+    btn.title = practiceContinuousView
+      ? "עבור לתצוגת שאלה אחת בכל פעם"
+      : "הצג שאלות ברצף (גלילה) במקום אחת אחת";
+  }
+
+  function buildPracticeContinuousCard(q, idx) {
+    const att = currentMode === "drill"
+      ? (drillSessionAttempts.get(q.id) || null)
+      : pendingRetry.has(q.id) ? null : progress.attempts[q.id];
+    const fl = progress.flags[q.id] || {};
+    const struckSet = currentMode === "drill"
+      ? (drillSessionStruck.get(q.id) || new Set())
+      : new Set(progress.struck[q.id] || []);
+    const order = getOptionOrder(q, shuffleOptions);
+    const hasAppeal = q.correct.length > 1 || q.allAccepted;
+
+    const card = document.createElement("article");
+    card.className = "question-card card practice-continuous-card";
+    card.id = `practiceQCard_${idx}`;
+    card.dataset.practiceIdx = String(idx);
+
+    const pdfHref = q.pdf ? (q.pdfPage ? `${encodeURI(q.pdf)}#page=${q.pdfPage}` : encodeURI(q.pdf)) : "";
+    const pdfLabel = q.pdfPage ? `📖 עמ׳ ${q.pdfPage} במבחן` : "📖 קובץ המבחן";
+    const drillBadgeHtml = currentMode === "drill"
+      ? `<span class="drill-streak">🔥 רצף תיקון: ${progress.drillStreak[q.id] || 0}/2</span>`
+      : "";
+
+    card.innerHTML = `
+      <div class="q-header">
+        <div class="q-meta">
+          <span class="q-badge exam-badge">${idx + 1}. ${escapeHtml(q.exam)} · שאלה ${q.num}</span>
+          <span class="q-badge subject-badge${q.exam === PRACTICE_EXAM_NAME ? " practice-badge" : ""}">${escapeHtml(formatSubject(getSubject(q)))}</span>
+          ${hasAppeal ? `<span class="q-badge appeal-badge">⚖️ שאלת ערעור</span>` : ""}
+          ${pdfHref ? `<a class="pdf-link" href="${pdfHref}" target="_blank" rel="noopener">${pdfLabel}</a>` : ""}
+        </div>
+        ${drillBadgeHtml}
+        <div class="q-flags">
+          <button type="button" class="flag-btn ${fl.star ? "active" : ""}" data-act="star" title="מועדפים / לחזרה" aria-label="סמן כמועדף">⭐</button>
+          <button type="button" class="flag-btn ${fl.unsure ? "active" : ""}" data-act="unsure" title="ניחשתי / לא בטוח" aria-label="סמן התלבטות">🤔</button>
+          <button type="button" class="flag-btn" data-act="problem" title="בעיות בשאלה – דווח או צפה בדיווחים" aria-label="בעיות בשאלה">
+            <span aria-hidden="true">⚠️</span>
+            <span class="flag-count hidden" data-role="problemCount"></span>
+          </button>
+        </div>
+      </div>
+      <div class="q-problem-banner hidden" data-role="problemBanner" role="alert"></div>
+      <div class="q-content-grid${q.images.length > 0 ? " has-images" : ""}">
+        <div class="q-stem" data-role="stem"></div>
+        <div class="q-images" data-role="images"></div>
+      </div>
+      <div class="q-options" data-role="options"></div>
+      <div class="q-feedback hidden" data-role="feedback"></div>
+      <div class="practice-continuous-actions">
+        ${att ? `<button type="button" class="btn-ghost btn-sm" data-act="retry">🔄 פתור שוב</button>` : ""}
+        <button type="button" class="btn-ghost btn-sm" data-act="openSingle">💬 פתח בתצוגה מלאה (הערות / לוח)</button>
+      </div>
+    `;
+
+    card.querySelector('[data-act="star"]').onclick = () => {
+      toggleQuestionFlag(q.id, "star");
+      refreshPracticeContinuousCard(idx);
+    };
+    card.querySelector('[data-act="unsure"]').onclick = () => {
+      toggleQuestionFlag(q.id, "unsure");
+      refreshPracticeContinuousCard(idx);
+    };
+    const problemBtn = card.querySelector('[data-act="problem"]');
+    const problemCount = card.querySelector('[data-role="problemCount"]');
+    problemBtn.onclick = () => openProblemModal(q.id);
+    updateProblemFlagButton(problemBtn, problemCount, q);
+    renderProblemBanner(card.querySelector('[data-role="problemBanner"]'), q);
+    renderHighlightedStem(card.querySelector('[data-role="stem"]'), q.stem, q.id);
+
+    const imgWrap = card.querySelector('[data-role="images"]');
+    q.images.forEach((src) => {
+      const box = document.createElement("div");
+      box.className = "q-image-wrap";
+      const img = document.createElement("img");
+      img.src = src;
+      img.alt = `תמונה לשאלה ${q.num}`;
+      img.loading = "lazy";
+      const hint = document.createElement("button");
+      hint.type = "button";
+      hint.className = "q-image-hint";
+      hint.textContent = "🔍 לחץ לזום";
+      const label = `${q.exam} · שאלה ${q.num}`;
+      const toBoardBtn = createImageToBoardButton(src, label);
+      box.append(img, toBoardBtn, hint);
+      box.onclick = () => { hint.focus({ preventScroll: true }); openLightbox(src, label); };
+      imgWrap.appendChild(box);
+    });
+
+    const optWrap = card.querySelector('[data-role="options"]');
+    order.forEach((origIdx, dispIdx) => {
+      const opt = q.options[origIdx];
+      const row = document.createElement("div");
+      row.className = "option-row" + (struckSet.has(origIdx) ? " struck" : "");
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "option-btn";
+      btn.innerHTML = `<span class="option-letter">${HEBREW_LETTERS[dispIdx]}.</span><span>${escapeHtml(opt.text)}</span>`;
+
+      if (att) {
+        const isCorrectOpt = q.correct.includes(origIdx);
+        const isSelected = att.selected === origIdx;
+        if (isCorrectOpt) btn.classList.add("correct");
+        else if (isSelected) btn.classList.add("wrong");
+      }
+
+      btn.onclick = () => handleAnswer(q, origIdx);
+      btn.oncontextmenu = (e) => {
+        e.preventDefault();
+        toggleStrike(q.id, origIdx);
+      };
+
+      const strikeBtn = document.createElement("button");
+      strikeBtn.type = "button";
+      strikeBtn.className = "strike-btn";
+      strikeBtn.setAttribute("aria-label", "פסול מסיח");
+      strikeBtn.textContent = "✂️";
+      strikeBtn.onclick = () => toggleStrike(q.id, origIdx);
+
+      row.append(btn, strikeBtn);
+      optWrap.appendChild(row);
+    });
+
+    if (att) {
+      const fb = card.querySelector('[data-role="feedback"]');
+      fb.classList.remove("hidden");
+      const isOk = att.isCorrect;
+      fb.className = "q-feedback " + (isOk ? "correct" : "wrong");
+      const correctLetters = q.correct
+        .map((cIdx) => {
+          const dispPos = order.indexOf(cIdx);
+          return dispPos >= 0 ? HEBREW_LETTERS[dispPos] : HEBREW_LETTERS[cIdx];
+        })
+        .join(" / ");
+      let html = isOk
+        ? `<strong>✅ תשובה נכונה!</strong>`
+        : `<strong>❌ לא מדויק.</strong> התשובה הנכונה: <strong>${correctLetters}</strong>`;
+      if (q.allAccepted) {
+        html += `<div class="muted" style="margin-top:4px;">⚖️ כל התשובות התקבלו בערעור.</div>`;
+      } else if (q.correct.length > 1) {
+        html += `<div class="muted" style="margin-top:4px;">⚖️ שאלת ערעור – מספר תשובות התקבלו (${correctLetters}).</div>`;
+      }
+      fb.innerHTML = html;
+    }
+
+    const retryBtn = card.querySelector('[data-act="retry"]');
+    if (retryBtn) {
+      retryBtn.onclick = () => {
+        if (currentMode === "drill") {
+          drillSessionAttempts.delete(q.id);
+        } else {
+          pendingRetry.add(q.id);
+        }
+        refreshPracticeContinuousCard(idx);
+      };
+    }
+
+    card.querySelector('[data-act="openSingle"]').onclick = () => {
+      practiceContinuousView = false;
+      savePracticeContinuousPref(false);
+      currentIndex = idx;
+      renderQuestion();
+      persistStudySession();
+      window.scrollTo({ top: 0, behavior: "smooth" });
+    };
+
+    return card;
+  }
+
+  function refreshPracticeContinuousCard(idx) {
+    const existing = document.getElementById(`practiceQCard_${idx}`);
+    const q = filteredList[idx];
+    if (!existing || !q) return;
+    existing.replaceWith(buildPracticeContinuousCard(q, idx));
+  }
+
+  function renderPracticeContinuousList() {
+    const listEl = el("practiceContinuousList");
+    if (!listEl) return;
+    listEl.innerHTML = "";
+    const count = Math.min(filteredList.length, practiceContinuousLimit);
+    for (let i = 0; i < count; i++) {
+      listEl.appendChild(buildPracticeContinuousCard(filteredList[i], i));
+    }
+    const remaining = filteredList.length - count;
+    const footer = document.createElement("div");
+    footer.className = "continuous-footer card";
+    footer.innerHTML = `
+      <span class="tabular-text">מציג ${count} מתוך ${filteredList.length} שאלות</span>
+      <div class="continuous-footer-actions">
+        ${remaining > 0 ? `<button type="button" class="btn-primary btn-sm" id="btnLoadMorePractice">טען עוד ${Math.min(PRACTICE_CONTINUOUS_PAGE_SIZE, remaining)} שאלות</button>` : ""}
+        ${remaining > 0 && remaining <= 100 ? `<button type="button" class="btn-secondary btn-sm" id="btnLoadAllPractice">הצג הכל (${filteredList.length})</button>` : ""}
+      </div>
+    `;
+    footer.querySelector("#btnLoadMorePractice")?.addEventListener("click", () => {
+      practiceContinuousLimit += PRACTICE_CONTINUOUS_PAGE_SIZE;
+      renderPracticeContinuousList();
+    });
+    footer.querySelector("#btnLoadAllPractice")?.addEventListener("click", () => {
+      practiceContinuousLimit = filteredList.length;
+      renderPracticeContinuousList();
+    });
+    listEl.appendChild(footer);
+  }
+
   function renderQuestion() {
     if (currentMode === "exam" || currentMode === "analytics" || currentMode === "leaderboard" || currentMode === "wisdom") return;
 
+    updatePracticeContinuousBtnUI();
     const card = el("questionCard");
+    const continuousList = el("practiceContinuousList");
     const empty = el("emptyState");
     if (filteredList.length === 0) {
       card.classList.add("hidden");
+      continuousList?.classList.add("hidden");
       empty.classList.remove("hidden");
       const titleEl = el("emptyStateTitle");
       const descEl = el("emptyStateDesc");
@@ -5368,8 +5601,20 @@
       updateDrawBoardTriggerUI(null);
       return;
     }
-    card.classList.remove("hidden");
     empty.classList.add("hidden");
+
+    if (isPracticeContinuousActive()) {
+      card.classList.add("hidden");
+      continuousList?.classList.remove("hidden");
+      if (practiceContinuousLimit < PRACTICE_CONTINUOUS_PAGE_SIZE) {
+        practiceContinuousLimit = PRACTICE_CONTINUOUS_PAGE_SIZE;
+      }
+      renderPracticeContinuousList();
+      return;
+    }
+
+    continuousList?.classList.add("hidden");
+    card.classList.remove("hidden");
 
     if (currentIndex >= filteredList.length) currentIndex = filteredList.length - 1;
     if (currentIndex < 0) currentIndex = 0;
@@ -5608,7 +5853,12 @@
       renderFilterChips();
       updateFilterCountsUI();
     }
-    renderQuestion();
+    if (isPracticeContinuousActive()) {
+      const idx = filteredList.findIndex((item) => item.id === q.id);
+      if (idx >= 0) refreshPracticeContinuousCard(idx);
+    } else {
+      renderQuestion();
+    }
   }
 
   function toggleStrike(qId, origIdx) {
@@ -5618,7 +5868,12 @@
       else set.add(origIdx);
       if (set.size > 0) drillSessionStruck.set(qId, set);
       else drillSessionStruck.delete(qId);
-      renderQuestion();
+      if (isPracticeContinuousActive()) {
+        const idx = filteredList.findIndex((item) => item.id === qId);
+        if (idx >= 0) refreshPracticeContinuousCard(idx);
+      } else {
+        renderQuestion();
+      }
       return;
     }
     const arr = new Set(progress.struck[qId] || []);
@@ -5628,7 +5883,12 @@
     if (!progress.struckUpdatedAt) progress.struckUpdatedAt = {};
     progress.struckUpdatedAt[qId] = Date.now();
     saveProgress();
-    renderQuestion();
+    if (isPracticeContinuousActive()) {
+      const idx = filteredList.findIndex((item) => item.id === qId);
+      if (idx >= 0) refreshPracticeContinuousCard(idx);
+    } else {
+      renderQuestion();
+    }
   }
 
   /**
@@ -6021,6 +6281,46 @@
     } catch {}
   }
 
+  function loadSimContinuousPref() {
+    try {
+      return localStorage.getItem(SIM_CONTINUOUS_VIEW_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function saveSimContinuousPref(enabled) {
+    try {
+      localStorage.setItem(SIM_CONTINUOUS_VIEW_KEY, enabled ? "1" : "0");
+    } catch {}
+  }
+
+  function loadPracticeContinuousPref() {
+    try {
+      return localStorage.getItem(PRACTICE_CONTINUOUS_VIEW_KEY) === "1";
+    } catch {
+      return false;
+    }
+  }
+
+  function savePracticeContinuousPref(enabled) {
+    try {
+      localStorage.setItem(PRACTICE_CONTINUOUS_VIEW_KEY, enabled ? "1" : "0");
+    } catch {}
+  }
+
+  function updateSimContinuousBtnUI() {
+    const btn = el("btnToggleSimContinuous");
+    if (!btn) return;
+    const isCont = Boolean(simState.continuousView);
+    btn.classList.toggle("active", isCont);
+    btn.setAttribute("aria-pressed", isCont ? "true" : "false");
+    btn.textContent = isCont ? "📄 שאלה אחת" : "📜 ברצף";
+    btn.title = isCont
+      ? "עבור לתצוגת שאלה אחת בכל פעם"
+      : "הצג את כל השאלות ברצף (גלילה)";
+  }
+
   function shuffleArrayInPlace(arr) {
     for (let i = arr.length - 1; i > 0; i--) {
       const j = Math.floor(Math.random() * (i + 1));
@@ -6295,6 +6595,9 @@
     if (el("simHideTimer")) {
       el("simHideTimer").checked = loadSimHideTimerPref();
     }
+    if (el("simContinuousView")) {
+      el("simContinuousView").checked = loadSimContinuousPref();
+    }
     const simShuffleEl = el("simShuffleOpts");
     if (simShuffleEl && simShuffleEl.dataset.initialized !== "1") {
       simShuffleEl.checked = false;
@@ -6529,6 +6832,7 @@
       elapsedSeconds: Math.max(0, Number(saved.elapsedSeconds) || 0),
       hasTimer,
       timerHidden: saved.timerHidden !== undefined ? Boolean(saved.timerHidden) : loadSimHideTimerPref(),
+      continuousView: loadSimContinuousPref(),
       label: saved.label || `סימולציה (${questions.length} שאלות)`,
       simType: saved.simType === "custom" ? "custom" : "full",
       examName: saved.examName || "",
@@ -6619,6 +6923,7 @@
       elapsedSeconds: 0,
       hasTimer: mins > 0,
       timerHidden,
+      continuousView: Boolean(el("simContinuousView")?.checked ?? loadSimContinuousPref()),
       label,
       simType: simType === "custom" ? "custom" : "full",
       examName,
@@ -6703,7 +7008,15 @@
       cell.onclick = () => {
         simState.currentIndex = idx;
         persistActiveSimulation({ syncCloud: true });
-        renderSimQuestion();
+        if (simState.continuousView) {
+          renderSimGrid();
+          const cardEl = document.getElementById(`simQCard_${idx}`);
+          if (cardEl) {
+            cardEl.scrollIntoView({ behavior: "smooth", block: "start" });
+          }
+        } else {
+          renderSimQuestion();
+        }
       };
       grid.appendChild(cell);
     });
@@ -6716,7 +7029,17 @@
     if (!simState.active) return;
     simState.answers.set(q.id, origIdx);
     persistActiveSimulation({ syncCloud: true });
-    renderSimQuestion();
+    if (simState.continuousView) {
+      const idx = simState.questions.findIndex((item) => item.id === q.id);
+      if (idx >= 0) {
+        simState.currentIndex = idx;
+        refreshSimContinuousCard(idx);
+      }
+      renderSimGrid();
+      updateSimContinuousFooter();
+    } else {
+      renderSimQuestion();
+    }
   }
 
   function toggleSimStrike(q, origIdx) {
@@ -6726,7 +7049,12 @@
     if (st.has(origIdx)) st.delete(origIdx);
     else st.add(origIdx);
     persistActiveSimulation({ syncCloud: true });
-    renderSimQuestion();
+    if (simState.continuousView) {
+      const idx = simState.questions.findIndex((item) => item.id === q.id);
+      if (idx >= 0) refreshSimContinuousCard(idx);
+    } else {
+      renderSimQuestion();
+    }
   }
 
   function toggleSimFlag(q) {
@@ -6734,7 +7062,13 @@
     if (simState.flagged.has(q.id)) simState.flagged.delete(q.id);
     else simState.flagged.add(q.id);
     persistActiveSimulation({ syncCloud: true });
-    renderSimQuestion();
+    if (simState.continuousView) {
+      const idx = simState.questions.findIndex((item) => item.id === q.id);
+      if (idx >= 0) refreshSimContinuousCard(idx);
+      renderSimGrid();
+    } else {
+      renderSimQuestion();
+    }
   }
 
   function prevSimQuestion() {
@@ -6751,8 +7085,145 @@
     renderSimQuestion();
   }
 
+  function buildSimContinuousCard(q, idx) {
+    const order = getOptionOrder(q, simState.shuffleOpts);
+    const selectedOrig = simState.answers.get(q.id);
+    const struckSet = simState.struck.get(q.id) || new Set();
+    const isFlagged = simState.flagged.has(q.id);
+    const isUnsure = Boolean(progress.flags[q.id]?.unsure);
+
+    const card = document.createElement("article");
+    card.className = "question-card card sim-continuous-card" + (selectedOrig !== undefined ? " is-answered" : "");
+    card.id = `simQCard_${idx}`;
+    card.dataset.simIdx = String(idx);
+
+    card.innerHTML = `
+      <div class="q-header">
+        <div class="q-meta">
+          <span class="q-badge exam-badge">שאלה ${idx + 1} מתוך ${simState.questions.length}</span>
+          <span class="q-badge subject-badge${q.exam === PRACTICE_EXAM_NAME ? " practice-badge" : ""}">${escapeHtml(formatSubject(getSubject(q)))} · ${escapeHtml(q.exam)}</span>
+        </div>
+        <div class="q-flags">
+          <button type="button" class="flag-btn ${isUnsure ? "active" : ""}" data-act="unsure" title="ניחשתי / התלבטתי — לחזור אחר כך" aria-label="סמן התלבטות" aria-pressed="${isUnsure ? "true" : "false"}">🤔 התלבטתי</button>
+          <button type="button" class="flag-btn ${isFlagged ? "active" : ""}" data-act="flag" title="סמן לבדיקה" aria-pressed="${isFlagged ? "true" : "false"}">🚩 סמן לבדיקה</button>
+          <button type="button" class="flag-btn" data-act="problem" title="בעיות בשאלה – דווח או צפה בדיווחים" aria-label="בעיות בשאלה">
+            <span aria-hidden="true">⚠️</span>
+            <span class="flag-count hidden" data-role="problemCount"></span>
+          </button>
+        </div>
+      </div>
+      <div class="q-problem-banner hidden" data-role="problemBanner" role="alert"></div>
+      <div class="q-content-grid${q.images.length > 0 ? " has-images" : ""}">
+        <div class="q-stem" data-role="stem"></div>
+        <div class="q-images" data-role="images"></div>
+      </div>
+      <div class="q-options" data-role="options"></div>
+    `;
+
+    card.querySelector('[data-act="unsure"]').onclick = () => {
+      toggleQuestionFlag(q.id, "unsure");
+      refreshSimContinuousCard(idx);
+      renderSimGrid();
+    };
+    card.querySelector('[data-act="flag"]').onclick = () => toggleSimFlag(q);
+    const problemBtn = card.querySelector('[data-act="problem"]');
+    const problemCount = card.querySelector('[data-role="problemCount"]');
+    problemBtn.onclick = () => openProblemModal(q.id);
+    updateProblemFlagButton(problemBtn, problemCount, q);
+    renderProblemBanner(card.querySelector('[data-role="problemBanner"]'), q);
+    renderHighlightedStem(card.querySelector('[data-role="stem"]'), q.stem, q.id);
+
+    const imgWrap = card.querySelector('[data-role="images"]');
+    q.images.forEach((src) => {
+      const box = document.createElement("div");
+      box.className = "q-image-wrap";
+      const img = document.createElement("img");
+      img.src = src;
+      img.alt = "תמונה";
+      img.loading = "lazy";
+      const hint = document.createElement("button");
+      hint.type = "button";
+      hint.className = "q-image-hint";
+      hint.textContent = "🔍 לחץ לזום";
+      const simLabel = `סימולציה · שאלה ${idx + 1}`;
+      const toBoardBtn = createImageToBoardButton(src, simLabel);
+      box.append(img, toBoardBtn, hint);
+      box.onclick = () => { hint.focus({ preventScroll: true }); openLightbox(src, simLabel); };
+      imgWrap.appendChild(box);
+    });
+
+    const optWrap = card.querySelector('[data-role="options"]');
+    order.forEach((origIdx, dispIdx) => {
+      const opt = q.options[origIdx];
+      const row = document.createElement("div");
+      row.className = "option-row" + (struckSet.has(origIdx) ? " struck" : "");
+
+      const btn = document.createElement("button");
+      btn.className = "option-btn" + (selectedOrig === origIdx ? " selected" : "");
+      btn.innerHTML = `<span class="option-letter">${HEBREW_LETTERS[dispIdx]}.</span><span>${escapeHtml(opt.text)}</span>`;
+      btn.onclick = () => selectSimOption(q, origIdx);
+      btn.oncontextmenu = (e) => {
+        e.preventDefault();
+        toggleSimStrike(q, origIdx);
+      };
+
+      const strikeBtn = document.createElement("button");
+      strikeBtn.type = "button";
+      strikeBtn.className = "strike-btn";
+      strikeBtn.setAttribute("aria-label", "פסול מסיח");
+      strikeBtn.textContent = "✂️";
+      strikeBtn.onclick = () => toggleSimStrike(q, origIdx);
+
+      row.append(btn, strikeBtn);
+      optWrap.appendChild(row);
+    });
+
+    return card;
+  }
+
+  function refreshSimContinuousCard(idx) {
+    const existing = document.getElementById(`simQCard_${idx}`);
+    const q = simState.questions[idx];
+    if (!existing || !q) return;
+    const replacement = buildSimContinuousCard(q, idx);
+    existing.replaceWith(replacement);
+  }
+
+  function updateSimContinuousFooter() {
+    const summaryEl = el("simContinuousFooterSummary");
+    if (summaryEl) {
+      summaryEl.textContent = `נענו ${simState.answers.size} מתוך ${simState.questions.length} שאלות`;
+    }
+  }
+
+  function renderSimContinuousList() {
+    const mount = el("simQuestionMount");
+    if (!mount) return;
+    mount.innerHTML = "";
+    const list = document.createElement("div");
+    list.className = "continuous-questions-list sim-continuous-list";
+    simState.questions.forEach((q, idx) => {
+      list.appendChild(buildSimContinuousCard(q, idx));
+    });
+    const footer = document.createElement("div");
+    footer.className = "continuous-footer card";
+    footer.innerHTML = `
+      <span id="simContinuousFooterSummary" class="tabular-text">נענו ${simState.answers.size} מתוך ${simState.questions.length} שאלות</span>
+      <button type="button" class="btn-danger" id="btnSubmitSimBottom">🏁 הגש מבחן</button>
+    `;
+    footer.querySelector("#btnSubmitSimBottom").onclick = () => el("btnSubmitSim")?.click();
+    list.appendChild(footer);
+    mount.appendChild(list);
+    hideMarkerFloatingPill();
+  }
+
   function renderSimQuestion() {
+    updateSimContinuousBtnUI();
     renderSimGrid();
+    if (simState.continuousView) {
+      renderSimContinuousList();
+      return;
+    }
     const q = simState.questions[simState.currentIndex];
     const mount = el("simQuestionMount");
     const order = getOptionOrder(q, simState.shuffleOpts);
@@ -10404,13 +10875,36 @@
 
     el("btnShuffleQuestions").onclick = shuffleFilteredQuestions;
     el("btnShuffleOptions").onclick = toggleShuffleOptions;
+    el("btnTogglePracticeContinuous")?.addEventListener("click", () => {
+      practiceContinuousView = !practiceContinuousView;
+      savePracticeContinuousPref(practiceContinuousView);
+      if (practiceContinuousView) {
+        practiceContinuousLimit = Math.max(PRACTICE_CONTINUOUS_PAGE_SIZE, currentIndex + 10);
+      }
+      renderQuestion();
+      if (practiceContinuousView) {
+        requestAnimationFrame(() => {
+          document.getElementById(`practiceQCard_${currentIndex}`)?.scrollIntoView({ behavior: "auto", block: "start" });
+        });
+      }
+    });
 
     el("btnJump").onclick = () => {
       const v = parseInt(el("jumpInput").value, 10);
       if (v >= 1 && v <= filteredList.length) {
         hasUserInteractedWithNav = true;
         currentIndex = v - 1;
-        renderQuestion();
+        if (isPracticeContinuousActive()) {
+          if (practiceContinuousLimit < v) {
+            practiceContinuousLimit = v + 10;
+            renderPracticeContinuousList();
+          }
+          requestAnimationFrame(() => {
+            document.getElementById(`practiceQCard_${currentIndex}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+          });
+        } else {
+          renderQuestion();
+        }
         persistStudySession();
       }
     };
@@ -10605,6 +11099,21 @@
     el("btnSimClearSubjects")?.addEventListener("click", () => setSimSubjectChipsActive(false));
     el("simHideTimer")?.addEventListener("change", (e) => {
       saveSimHideTimerPref(e.target.checked);
+    });
+    el("simContinuousView")?.addEventListener("change", (e) => {
+      saveSimContinuousPref(e.target.checked);
+    });
+    el("btnToggleSimContinuous")?.addEventListener("click", () => {
+      if (!simState.active) return;
+      simState.continuousView = !simState.continuousView;
+      saveSimContinuousPref(simState.continuousView);
+      if (el("simContinuousView")) el("simContinuousView").checked = simState.continuousView;
+      renderSimQuestion();
+      if (simState.continuousView) {
+        requestAnimationFrame(() => {
+          document.getElementById(`simQCard_${simState.currentIndex}`)?.scrollIntoView({ behavior: "auto", block: "start" });
+        });
+      }
     });
     el("btnToggleSimTimer")?.addEventListener("click", () => {
       if (!simState.active || !simState.hasTimer) return;
@@ -14817,20 +15326,21 @@
         html: `
           <p class="tour-lead">הכינוי האנונימי שלך במכשיר זה הוא <span class="tour-tag">${identityLabel}</span>.</p>
           <ul class="tour-points">
-            <li><strong>שמירה אוטומטית מלאה:</strong> ההתקדמות, הסימונים וההערות שלך נשמרים אוטומטית בדפדפן ובענן מרגע הפתרון — ללא צורך בהרשמה.</li>
-            <li>סיור קצר בן 7 צעדים יראה לך איפה נמצא כל כלי באתר.</li>
+            <li><strong>שמירה אוטומטית מלאה:</strong> ההתקדמות, הסימונים, המרקורים, ציורי הלוח וההערות שלך נשמרים אוטומטית בדפדפן ובענן — ללא צורך בהרשמה.</li>
+            <li>סיור קצר בן 7 צעדים יראה לך את כל הכלים והפיצ'רים באתר.</li>
           </ul>
         `,
       },
       {
         target: "#modeTabs",
-        title: "🧭 6 מצבי לימוד",
+        title: "🧭 7 מצבי לימוד",
         html: `
           <ul class="tour-points">
-            <li><strong>תרגול:</strong> פתרון חופשי עם משוב מיידי והערות.</li>
-            <li><strong>סימולציית מבחן:</strong> תנאי מבחן אמיתיים עם טיימר ומפת שאלות.</li>
+            <li><strong>תרגול:</strong> פתרון חופשי עם משוב מיידי, הערות ותצוגה אחת אחת או <strong>ברצף</strong> (<span class="tour-tag">📜</span>).</li>
+            <li><strong>סימולציית מבחן:</strong> מבחן עבר מלא או מותאם אישית עם טיימר (ניתן להסתרה והשהייה), מפת שאלות, תצוגה <strong>ברצף</strong> והיסטוריית מבחנים לתחקור טעויות.</li>
             <li><strong>תיקון טעויות:</strong> חזרה ממוקדת עד <strong>2 הצלחות ברצף</strong> לכל שאלה.</li>
-            <li><strong>כרטיסיות, אנליטיקה ולידרבורד:</strong> שינון מהיר, מעקב מוכנות ודירוג משתתפים.</li>
+            <li><strong>כרטיסיות, אנליטיקה ולידרבורד:</strong> שינון מהיר, מעקב מוכנות לפי מקצוע ודירוג משתתפים.</li>
+            <li><strong>חכמת ההמונים:</strong> עיון מרוכז בכל השאלות עם הערות ופנינים של הקהילה, מסודר לפי מקצוע ושנה.</li>
           </ul>
         `,
       },
@@ -14840,7 +15350,7 @@
         html: `
           <ul class="tour-points">
             <li>מציג את מצב הסנכרון בענן בזמן אמת.</li>
-            <li>לחיצה פותחת <strong>קוד סנכרון בן 12 תווים, קישור קסם ו-QR</strong> כדי להעביר או למזג את ההתקדמות והכינוי שלך בין המחשב, האייפד והטלפון.</li>
+            <li>לחיצה פותחת <strong>קוד סנכרון בן 12 תווים, קישור קסם ו-QR</strong> כדי להעביר או למזג את ההתקדמות, הסימונים וסימולציות פעילות בין המחשב, האייפד והטלפון.</li>
           </ul>
         `,
       },
@@ -14850,30 +15360,32 @@
         html: `
           <ul class="tour-points">
             <li>הכינוי שלך (<span class="tour-tag">${identityLabel}</span>) וכפתור <strong>מחוברים עכשיו</strong> לראות מי מתרגל כרגע.</li>
-            <li><strong>ייצוא</strong> שאלות והערות לפי נושא, שנה וסטטוס (Markdown/ZIP/CSV/JSON) ו<strong>גיבוי</strong> מלא לקובץ JSON.</li>
-            <li>החלפת <strong>מצב כהה/בהיר</strong>, ובמחשב גם <strong>קיצורי מקלדת</strong>.</li>
+            <li><strong>ייצוא</strong> שאלות והערות לפי נושא, שנה וסטטוס (Markdown/ZIP/CSV/JSON) ו<strong>גיבוי ושחזור</strong> מלא לקובץ JSON.</li>
+            <li><strong>הצעות ותלונות</strong>, החלפת <strong>מצב כהה/בהיר</strong>, <strong>קיצורי מקלדת</strong>, וכפתור <strong>הסתרת סרגל עליון</strong> (<span class="tour-tag">H</span>).</li>
           </ul>
         `,
       },
       {
         target: "#filterPanel",
         compactTarget: "#filterPanel .filter-header",
-        title: "🔍 חיפוש, סינון וערבוב",
+        title: "🔍 חיפוש, סינון, ערבוב ותצוגה ברצף",
         html: `
           <ul class="tour-points">
             <li>חיפוש חופשי בכל השאלות, המסיחים וההערות.</li>
-            <li>ערבוב שאלות או מסיחים (<span class="tour-tag">🔀</span> / <span class="tour-tag">🎲</span>).</li>
-            <li>פתיחת <strong>סינון</strong> לפילוח לפי שנה, מקצוע וסטטוס (טעיתי, מועדפים, עם תמונה, עם הערות קהילה) או קפיצה ישירה לשאלה.</li>
+            <li>ערבוב שאלות/מסיחים (<span class="tour-tag">🔀</span> / <span class="tour-tag">🎲</span>) וכפתור <span class="tour-tag">📜 ברצף</span> להצגת שאלות בגלילה רציפה במקום אחת אחת.</li>
+            <li>פתיחת <strong>סינון</strong> לפילוח לפי שנה, מקצוע (כולל איחוד תתי-פתולוגיה) וסטטוס (לא נפתרו, טעיתי, מועדפים, התלבטתי, בעייתיות, עם תמונה/הערות) או קפיצה ישירה לשאלה.</li>
           </ul>
         `,
       },
       {
         target: "#questionCard .q-header",
-        title: "⭐ סימונים, פסילה ודיווח",
+        title: "🎨 לוח ציור, מרקר, סימונים ופסילה",
         html: `
           <ul class="tour-points">
-            <li><span class="tour-tag">⭐</span> מועדפים, <span class="tour-tag">🤔</span> התלבטתי, <span class="tour-tag">⚠️</span> דיווח בעיה לכולם, וקישור <span class="tour-tag">📖</span> למבחן המקורי.</li>
-            <li><strong>בשאלה עצמה:</strong> לחיצה על <span class="tour-tag">✂️</span> (או קליק ימני / <span class="tour-tag">Shift+1–5</span>) פוסלת מסיח, ולחיצה על תמונה פותחת זום.</li>
+            <li><strong>לוח ציור אישי</strong> (<span class="tour-tag">לוח</span> / <span class="tour-tag">D</span>): כתיבה ושרטוט לצד השאלה, כולל שליחת תמונות מהשאלה ישירות ללוח.</li>
+            <li><strong>מרקר צהוב</strong> (<span class="tour-tag">🖍️</span> / <span class="tour-tag">M</span>): סימון מילות מפתח בגוף השאלה (נשמר אוטומטית) וניקוי (<span class="tour-tag">🧹</span>).</li>
+            <li><span class="tour-tag">⭐</span> מועדפים (<span class="tour-tag">S</span>), <span class="tour-tag">🤔</span> התלבטתי, <span class="tour-tag">⚠️</span> דיווח בעיה לכולם, וקישור <span class="tour-tag">📖</span> לעמוד במבחן המקורי.</li>
+            <li><strong>בשאלה עצמה:</strong> <span class="tour-tag">✂️</span> (או קליק ימני / <span class="tour-tag">Shift+1–5</span>) לפסילת מסיח, ולחיצה על תמונה פותחת זום.</li>
           </ul>
         `,
       },
@@ -14883,7 +15395,7 @@
         html: `
           <ul class="tour-points">
             <li>המגירה סגורה כברירת מחדל כדי למנוע ספוילרים (לחיצה או <span class="tour-tag">N</span> לפתיחה).</li>
-            <li>אפשר לקרוא פנינים של כולם ולפרסם, לערוך או למחוק הערה משלך בענן.</li>
+            <li>אפשר לקרוא פנינים ותגובות של כולם, לצרף או להדביק <strong>תמונות</strong> (<span class="tour-tag">Ctrl+V</span>), ולפרסם, לערוך או למחוק הערה משלך בענן.</li>
             <li>ניתן לפתוח את המדריך שוב בכל רגע דרך כפתור <span class="tour-tag">?</span> בסרגל העליון.</li>
           </ul>
         `,

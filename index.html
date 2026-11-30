@@ -17,7 +17,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Heebo:wght@400;500;600;700;800&display=swap" />
-  <link rel="stylesheet" href="styles.css?v=20261128b" />
+  <link rel="stylesheet" href="styles.css?v=20261130a" />
 </head>
 <body>
   <header class="topbar">
@@ -285,6 +285,11 @@
             <span>ערבב מסיחים</span>
           </button>
 
+          <button type="button" class="btn-secondary btn-sm" id="btnTogglePracticeContinuous" title="החלף בין שאלה אחת לתצוגה ברצף" aria-pressed="false">
+            <span aria-hidden="true">📜</span>
+            <span class="btn-label-desktop">ברצף</span>
+          </button>
+
           <button type="button" class="btn-secondary btn-sm filter-expand-btn" id="btnToggleFilters" aria-expanded="true" aria-controls="filterBody">
             <svg class="ui-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
@@ -495,6 +500,8 @@
           </button>
         </div>
       </article>
+
+      <div class="continuous-questions-list practice-continuous-list hidden" id="practiceContinuousList"></div>
     </section>
 
     <!-- Exam Simulation View -->
@@ -567,6 +574,10 @@
               <input type="checkbox" id="simShuffleOpts" autocomplete="off" />
               <span>ערבב סדר מסיחים בכל שאלה</span>
             </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="simContinuousView" />
+              <span>הצג את כל השאלות ברצף (גלילה) במקום אחת אחת</span>
+            </label>
             <button type="button" class="btn-primary btn-lg" id="btnStartSim" style="margin-top: 20px; width: 100%;">🚀 התחל סימולציה</button>
           </div>
         </div>
@@ -590,6 +601,7 @@
           </div>
           <div class="hud-actions">
             <button type="button" class="btn-ghost btn-sm" id="btnPauseSim" title="השהה סימולציה ושמור להמשך">⏸️ השהה</button>
+            <button type="button" class="btn-secondary btn-sm" id="btnToggleSimContinuous" title="החלף בין תצוגת שאלה אחת לתצוגת כל השאלות ברצף" aria-pressed="false">📜 ברצף</button>
             <button type="button" class="btn-secondary btn-sm" id="btnToggleSimGrid">🗺️ מפת שאלות</button>
             <button type="button" class="btn-danger btn-sm" id="btnSubmitSim">🏁 הגש מבחן</button>
           </div>
@@ -1894,6 +1906,6 @@
   <script src="drawboard.js?v=20261126b"></script>
   <script src="export.js?v=20261128a"></script>
   <script src="dialog-controls.js?v=20261127a"></script>
-  <script src="app.js?v=20261129a"></script>
+  <script src="app.js?v=20261130a"></script>
 </body>
 </html>
